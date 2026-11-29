@@ -1,0 +1,24 @@
+version: '3.8'
+
+services:
+  ziyuan:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ziyuan-aggregator:latest
+    container_name: ziyuan-cms-aggregator
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/app/backend/data
+      - ./downloads:/app/backend/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

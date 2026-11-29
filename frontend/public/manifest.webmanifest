@@ -1,0 +1,17 @@
+{
+  "name": "聚合影视资源搜索与下载平台",
+  "short_name": "影视聚合",
+  "description": "多源智能合并去重 · HLS 原生无缝秒播 · 内置 FFmpeg 转封装 · 剧集高速多线程下载",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/vite.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

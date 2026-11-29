@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+*/node_modules/
+
+# Production build outputs
+dist/
+*/dist/
+
+# Binaries and executables
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+backend/server
+backend/server.exe
+
+# Database backups and runtime downloads
+backend/data/backups/
+backend/data/*.db-shm
+backend/data/*.db-wal
+backend/downloads/
+downloads/
+.temp/
+*.part
+
+# Log files
+*.log
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*tmp_*
+
