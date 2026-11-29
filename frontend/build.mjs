@@ -11,6 +11,15 @@ const distDir = path.resolve(rootDir, 'dist')
 const assetsDir = path.resolve(distDir, 'assets')
 const pubDir = path.resolve(rootDir, 'public')
 
+// esbuild spills large chunks into a temp file and deletes it right after. On Windows that
+// delete can be refused ("Access is denied") when %TEMP% is locked by antivirus or carries
+// restrictive ACLs (sandboxed shells do this), which aborts renderChunk and fails the whole
+// build. Point it at a directory inside the project, where the build always has write access.
+const esbuildTmpDir = path.resolve(rootDir, 'node_modules', '.cache', 'esbuild-tmp')
+fs.mkdirSync(esbuildTmpDir, { recursive: true })
+process.env.TEMP = esbuildTmpDir
+process.env.TMP = esbuildTmpDir
+
 console.log('Starting custom Vite build without .vite-temp...')
 
 // Pre-clean assets in dist/assets before build to prevent Windows file-lock overwrite collisions
