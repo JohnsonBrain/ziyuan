@@ -1,4 +1,11 @@
-import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useEffect,
+  useState,
+  useMemo,
+  useRef,
+  useCallback } from 'react';
 import {
   Download,
   Pause,
@@ -6,7 +13,6 @@ import {
   Trash2,
   CheckCircle2,
   AlertTriangle,
-  Film,
   HardDrive,
   RefreshCw,
   Clock,
@@ -23,12 +29,9 @@ import {
   Bell,
   LayoutList,
   List,
-  ChevronDown,
-  ChevronUp,
   CheckCheck,
   ArrowUp,
   ArrowDown,
-  ArrowUpDown,
   Loader2,
   Copy,
   Link2,
@@ -44,6 +47,10 @@ import { useAuth } from '../context/AuthContext';
 import { SeriesAccordionCard, GroupedSeries } from '../components/SeriesAccordionCard';
 import { processAutoMergeBatches } from '../utils/autoMerge';
 import { compareEpisodeNames } from '../utils/episode';
+import { computeTaskCounts, filterTasks, sameTaskCounts, sortTasks } from '../utils/taskFilters';
+import { formatBytes, formatSpeed } from '../utils/format';
+import { useDownloadTabTitle } from '../hooks/useDownloadTabTitle';
+import { groupSeries } from '../utils/groupSeries';
 
 // Lazy load modals and video player to optimize bundle size
 const VideoPlayerModal = React.lazy(() => import('../components/VideoPlayerModal'));
@@ -55,29 +62,6 @@ const SwitchSourceModal = React.lazy(() =>
 );
 
 type FilterTab = 'all' | 'downloading' | 'completed' | 'failed' | 'other';
-
-interface TaskCounts {
-  all: number;
-  downloading: number;
-  completed: number;
-  failed: number;
-  other: number;
-}
-
-const computeTaskCounts = (list: DownloadTask[]): TaskCounts => ({
-  all: list.length,
-  downloading: list.filter((t) => t.status === 'downloading' || t.status === 'merging').length,
-  completed: list.filter((t) => t.status === 'completed').length,
-  failed: list.filter((t) => t.status === 'failed').length,
-  other: list.filter((t) => t.status === 'paused' || t.status === 'pending').length,
-});
-
-const sameTaskCounts = (a: TaskCounts, b: TaskCounts) =>
-  a.all === b.all &&
-  a.downloading === b.downloading &&
-  a.completed === b.completed &&
-  a.failed === b.failed &&
-  a.other === b.other;
 type SortByField = 'createdAt' | 'progress' | 'speed' | 'size' | 'title';
 type SortOrder = 'desc' | 'asc';
 
@@ -198,8 +182,8 @@ export const DownloadsPage: React.FC = () => {
           ? `全局下载限速已设定为 ${updated.maxDownloadSpeedMB} MB/s`
           : '已解除全局下载限速 (不限速)'
       );
-    } catch (err: any) {
-      error(`更新下载限速失败: ${err.message || '网络异常'}`);
+    } catch (err) {
+      error(`更新下载限速失败: ${getErrorMessage(err) || '网络异常'}`);
     } finally {
       setSavingSpeed(false);
     }
@@ -242,8 +226,8 @@ export const DownloadsPage: React.FC = () => {
         } else if (p === 'denied') {
           error('桌面通知权限已被禁用，请在浏览器地址栏网站设置中允许通知。');
         }
-      } catch (err: any) {
-        error(`申请权限失败: ${err.message || err}`);
+      } catch (err) {
+        error(`申请权限失败: ${getErrorMessage(err) || err}`);
       }
     } else {
       info('当前浏览器不支持 HTML5 Notification API');
@@ -270,8 +254,8 @@ export const DownloadsPage: React.FC = () => {
       setMergeCompletedTasks(comp);
       setMergeInitialTitle(initialTitle);
       setShowMergeModal(true);
-    } catch (err: any) {
-      error(`获取已完成分集列表失败: ${err.message || err}`);
+    } catch (err) {
+      error(`获取已完成分集列表失败: ${getErrorMessage(err) || err}`);
     } finally {
       setMergeLoading(false);
     }
@@ -307,7 +291,7 @@ export const DownloadsPage: React.FC = () => {
         );
       }
     } catch (_) {}
-  }, [user?.id]);
+  }, [user?.id, success, error]);
 
   const fetchTasks = async (
     overrideTab = filterTab,
@@ -453,8 +437,8 @@ export const DownloadsPage: React.FC = () => {
     // to avoid React state thrashing when dozens of tasks download simultaneously
     const pendingEvents = new Map<string, DownloadEvent>();
     let rafId: number | null = null;
-    let throttleTimer: any = null;
-    let refreshUnknownTimer: any = null;
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshUnknownTimer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleRefreshUnknownTasks = () => {
       if (refreshUnknownTimer) return;
@@ -632,8 +616,8 @@ export const DownloadsPage: React.FC = () => {
       await api.pauseTask(id);
       fetchTasks();
       info('任务已暂停');
-    } catch (err: any) {
-      error(`暂停失败: ${err.message || err}`);
+    } catch (err) {
+      error(`暂停失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -642,8 +626,8 @@ export const DownloadsPage: React.FC = () => {
       await api.resumeTask(id);
       fetchTasks();
       info('任务已开始调度下载');
-    } catch (err: any) {
-      error(`恢复失败: ${err.message || err}`);
+    } catch (err) {
+      error(`恢复失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -652,8 +636,8 @@ export const DownloadsPage: React.FC = () => {
       await api.retryTask(id);
       fetchTasks();
       info('任务已加入重试调度队列');
-    } catch (err: any) {
-      error(`重试失败: ${err.message || err}`);
+    } catch (err) {
+      error(`重试失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -662,8 +646,8 @@ export const DownloadsPage: React.FC = () => {
       await api.topTask(id);
       fetchTasks();
       success('任务已置顶并优先调度下载');
-    } catch (err: any) {
-      error(`置顶失败: ${err.message || err}`);
+    } catch (err) {
+      error(`置顶失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -684,8 +668,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('pause');
       fetchTasks();
       info(`已暂停 ${res.affected} 个下载任务`);
-    } catch (err: any) {
-      error(`批量暂停失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量暂停失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -694,8 +678,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('resume');
       fetchTasks();
       success(`已恢复 ${res.affected} 个下载任务`);
-    } catch (err: any) {
-      error(`批量恢复失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量恢复失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -704,8 +688,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('retry');
       fetchTasks();
       info(`已将 ${res.affected} 个失败任务重新加入下载调度队列`);
-    } catch (err: any) {
-      error(`批量重试失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量重试失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -721,8 +705,8 @@ export const DownloadsPage: React.FC = () => {
     try {
       await api.openTaskFolder(taskId);
       success('已在系统资源管理器中定位选中该文件');
-    } catch (err: any) {
-      error(`打开目录失败: ${err.message || err}`);
+    } catch (err) {
+      error(`打开目录失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -812,8 +796,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('pause', Array.from(selectedTaskIds));
       fetchTasks();
       info(`已成功暂停选中的 ${res.affected} 个任务`);
-    } catch (err: any) {
-      error(`批量暂停失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量暂停失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -823,8 +807,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('resume', Array.from(selectedTaskIds));
       fetchTasks();
       success(`已成功开始调度选中的 ${res.affected} 个任务`);
-    } catch (err: any) {
-      error(`批量恢复失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量恢复失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -834,8 +818,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('retry', Array.from(selectedTaskIds));
       fetchTasks();
       info(`已将选中的 ${res.affected} 个任务重新加入调度队列`);
-    } catch (err: any) {
-      error(`批量重试失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量重试失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -857,8 +841,8 @@ export const DownloadsPage: React.FC = () => {
       });
       setDeletingTasks(null);
       fetchTasks();
-    } catch (err: any) {
-      error(`删除失败: ${err.message || err}`);
+    } catch (err) {
+      error(`删除失败: ${getErrorMessage(err) || err}`);
     } finally {
       setDeleteOperating(false);
     }
@@ -900,8 +884,8 @@ export const DownloadsPage: React.FC = () => {
         document.body.removeChild(textarea);
       }
       success(`已复制 ${selected.length} 个任务的播放/下载链接至剪贴板`);
-    } catch (err: any) {
-      error(`复制失败: ${err.message || err}`);
+    } catch (err) {
+      error(`复制失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -927,7 +911,7 @@ export const DownloadsPage: React.FC = () => {
         if (all && all.length > 0) {
           tasksToExport = all;
         }
-      } catch (err: any) {
+      } catch (err) {
         console.warn('Failed to fetch full task list for export, falling back to current page:', err);
       }
     }
@@ -973,11 +957,20 @@ export const DownloadsPage: React.FC = () => {
     try {
       const text = await file.text();
       const data = JSON.parse(text);
-      let items: any[] = [];
+      type ImportedTaskItem = {
+        sourceUrl?: string;
+        url?: string;
+        title?: string;
+        sourceName?: string;
+        episode?: string;
+        episodeName?: string;
+        name?: string;
+      };
+      let items: ImportedTaskItem[] = [];
       if (Array.isArray(data)) {
-        items = data;
+        items = data as ImportedTaskItem[];
       } else if (data && Array.isArray(data.tasks)) {
-        items = data.tasks;
+        items = data.tasks as ImportedTaskItem[];
       } else {
         throw new Error('未识别的 JSON 数据格式，请确保是由系统导出的任务清单');
       }
@@ -1015,7 +1008,7 @@ export const DownloadsPage: React.FC = () => {
         try {
           const res = await api.createDownloadTasks(group.title, group.sourceName, group.episodes);
           totalImported += res.length;
-        } catch (err: any) {
+        } catch (err) {
           console.error('Import group failed:', group.title, err);
         }
       }
@@ -1026,51 +1019,13 @@ export const DownloadsPage: React.FC = () => {
       } else {
         error('导入任务失败，请检查网络或后端状态');
       }
-    } catch (err: any) {
-      error(`解析任务文件失败: ${err.message || err}`);
+    } catch (err) {
+      error(`解析任务文件失败: ${getErrorMessage(err) || err}`);
     }
-  };
-
-  const formatSpeed = (bytesSec: number) => {
-    if (!bytesSec || bytesSec <= 0) return '0 B/s';
-    if (bytesSec >= 1024 * 1024) {
-      return `${(bytesSec / (1024 * 1024)).toFixed(2)} MB/s`;
-    }
-    if (bytesSec >= 1024) {
-      return `${(bytesSec / 1024).toFixed(1)} KB/s`;
-    }
-    return `${bytesSec} B/s`;
-  };
-
-  const formatBytes = (bytes: number) => {
-    if (!bytes || bytes <= 0) return '0 MB';
-    if (bytes >= 1024 * 1024 * 1024) {
-      return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-    }
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
   // Dynamic browser tab title: report real-time downloading speed and active count
-  useEffect(() => {
-    const activeTasks = tasks.filter(
-      (t) => t.status === 'downloading' || t.status === 'merging'
-    );
-    const activeCount = activeTasks.length;
-    const totalSpeed = activeTasks.reduce((acc, t) => acc + (t.speedBytesSec || 0), 0);
-
-    const prevTitle = '影视资源聚合';
-
-    if (activeCount > 0) {
-      const speedStr = formatSpeed(totalSpeed);
-      document.title = `[${speedStr}] 下载中 (${activeCount}) - 影视资源聚合`;
-    } else {
-      document.title = '下载管理中心 - 影视资源聚合';
-    }
-
-    return () => {
-      document.title = prevTitle;
-    };
-  }, [tasks]);
+  useDownloadTabTitle(tasks);
 
   // Exponential moving average (EMA) speed smoothing cache for stable ETA prediction
   const smoothedSpeedMapRef = useRef<Map<string, { speed: number; zeroTicks: number }>>(new Map());
@@ -1188,14 +1143,11 @@ export const DownloadsPage: React.FC = () => {
     }
     if (!base) return '';
     const params = new URLSearchParams();
-    // Prefer the short-lived media token: this URL is written to access logs, browser
-    // history and the clipboard, so it must not carry the full session JWT.
+    // Media URLs carry only the short-lived media token: this URL is written to access
+    // logs, browser history and the clipboard, so it must never include the session JWT.
     const mediaToken = mediaTokenRef.current;
-    const sessionToken = localStorage.getItem('zy_auth_token');
     if (mediaToken) {
       params.set('mt', mediaToken);
-    } else if (sessionToken) {
-      params.set('token', sessionToken);
     }
     if (forDownload) params.set('download', '1');
     const qs = params.toString();
@@ -1271,203 +1223,22 @@ export const DownloadsPage: React.FC = () => {
   };
 
   // Filter tasks by tab and debounced search text for fluid non-blocking UI responsiveness
-  const filteredTasks = useMemo(() => {
-    const q = debouncedSearchText.trim().toLowerCase();
-    return tasks.filter((t) => {
-      // Tab filter
-      if (filterTab === 'downloading' && t.status !== 'downloading' && t.status !== 'merging') {
-        return false;
-      }
-      if (filterTab === 'completed' && t.status !== 'completed') {
-        return false;
-      }
-      if (filterTab === 'failed' && t.status !== 'failed') {
-        return false;
-      }
-      if (
-        filterTab === 'other' &&
-        t.status !== 'paused' &&
-        t.status !== 'pending'
-      ) {
-        return false;
-      }
-
-      // Search text filter
-      if (q) {
-        return (
-          t.title.toLowerCase().includes(q) ||
-          t.episode.toLowerCase().includes(q) ||
-          t.sourceName.toLowerCase().includes(q)
-        );
-      }
-
-      return true;
-    });
-  }, [tasks, filterTab, debouncedSearchText]);
+  const filteredTasks = useMemo(
+    () => filterTasks(tasks, filterTab, debouncedSearchText),
+    [tasks, filterTab, debouncedSearchText]
+  );
 
   // Derived sorted tasks for flat view
-  const sortedTasks = useMemo(() => {
-    const list = [...filteredTasks];
-    list.sort((a, b) => {
-      let cmp = 0;
-      switch (sortBy) {
-        case 'progress':
-          cmp = (a.progress || 0) - (b.progress || 0);
-          break;
-        case 'speed': {
-          const sA = a.speedBytesSec || 0;
-          const sB = b.speedBytesSec || 0;
-          const diff = Math.abs(sA - sB);
-          const maxS = Math.max(sA, sB, 1);
-          // Hysteresis threshold: if speeds are within 150KB/s & 15%, preserve stable order by creation time to prevent card jitter
-          if (diff < 150 * 1024 && diff / maxS < 0.15) {
-            const tA = new Date(a.createdAt || 0).getTime();
-            const tB = new Date(b.createdAt || 0).getTime();
-            cmp = tA - tB;
-          } else {
-            cmp = sA - sB;
-          }
-          break;
-        }
-        case 'size':
-          cmp = (a.totalBytes || 0) - (b.totalBytes || 0);
-          break;
-        case 'title':
-          cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
-          if (cmp === 0) {
-            cmp = a.episode.localeCompare(b.episode, undefined, { numeric: true, sensitivity: 'base' });
-          }
-          break;
-        case 'createdAt':
-        default: {
-          const tA = new Date(a.createdAt || 0).getTime();
-          const tB = new Date(b.createdAt || 0).getTime();
-          cmp = tA - tB;
-          break;
-        }
-      }
-      return sortOrder === 'desc' ? -cmp : cmp;
-    });
-    return list;
-  }, [filteredTasks, sortBy, sortOrder]);
+  const sortedTasks = useMemo(
+    () => sortTasks(filteredTasks, sortBy, sortOrder),
+    [filteredTasks, sortBy, sortOrder]
+  );
 
   // Derived grouped series from filtered tasks, with group-level sorting
-  const groupedSeries = useMemo<GroupedSeries[]>(() => {
-    const map = new Map<string, DownloadTask[]>();
-    for (const task of filteredTasks) {
-      const list = map.get(task.title) || [];
-      list.push(task);
-      map.set(task.title, list);
-    }
-
-    const result: GroupedSeries[] = [];
-    const isMergeTask = (t: DownloadTask) => t.sourceName === '本地合并' || t.episode.startsWith('【全集合并】');
-
-    for (const [title, groupTasks] of map.entries()) {
-      // Put regular episodes first sorted naturally, and full-series merge tasks at the end
-      const normalEpisodes = groupTasks
-        .filter((t) => !isMergeTask(t))
-        .sort((a, b) => compareEpisodeNames(a.episode, b.episode));
-      const mergeTasks = groupTasks
-        .filter((t) => isMergeTask(t))
-        .sort((a, b) => compareEpisodeNames(a.episode, b.episode));
-      const sorted = [...normalEpisodes, ...mergeTasks];
-
-      // Exclude full-series merge tasks from episode count calculations to prevent inflating stats (e.g. 10 eps becoming 11)
-      const statsPool = normalEpisodes.length > 0 ? normalEpisodes : sorted;
-
-      let completed = 0;
-      let active = 0;
-      let failed = 0;
-      let paused = 0;
-      let bytes = 0;
-      let dlSegs = 0;
-      let totSegs = 0;
-      let speed = 0;
-      let progressSum = 0;
-      let latestTime = 0;
-      const sourcesSet = new Set<string>();
-
-      for (const t of statsPool) {
-        if (t.status === 'completed') completed++;
-        else if (t.status === 'downloading' || t.status === 'merging') active++;
-        else if (t.status === 'failed') failed++;
-        else if (t.status === 'paused') paused++;
-
-        bytes += t.totalBytes || 0;
-        dlSegs += t.downloadedSegments || 0;
-        totSegs += t.totalSegments || 0;
-        if (t.status === 'downloading') {
-          speed += t.speedBytesSec || 0;
-        }
-        progressSum += t.progress || 0;
-        const taskTime = new Date(t.createdAt || 0).getTime();
-        if (taskTime > latestTime) latestTime = taskTime;
-        if (t.sourceName) sourcesSet.add(t.sourceName);
-      }
-
-      for (const t of mergeTasks) {
-        const taskTime = new Date(t.createdAt || 0).getTime();
-        if (taskTime > latestTime) latestTime = taskTime;
-        if (t.status === 'merging') {
-          active++;
-        }
-      }
-
-      result.push({
-        title,
-        tasks: sorted,
-        totalEpisodes: statsPool.length,
-        completedCount: completed,
-        activeCount: active,
-        failedCount: failed,
-        pausedCount: paused,
-        totalBytes: bytes,
-        downloadedSegments: dlSegs,
-        totalSegments: totSegs,
-        speedBytesSec: speed,
-        avgProgress: statsPool.length > 0 ? progressSum / statsPool.length : 0,
-        isAllCompleted: completed === statsPool.length && statsPool.length > 0,
-        sourceNames: Array.from(sourcesSet),
-        latestCreatedAt: latestTime,
-      });
-    }
-
-    // Sort series groups according to selected sortBy and sortOrder
-    result.sort((a, b) => {
-      let cmp = 0;
-      switch (sortBy) {
-        case 'progress':
-          cmp = a.avgProgress - b.avgProgress;
-          break;
-        case 'speed': {
-          const sA = a.speedBytesSec;
-          const sB = b.speedBytesSec;
-          const diff = Math.abs(sA - sB);
-          const maxS = Math.max(sA, sB, 1);
-          if (diff < 200 * 1024 && diff / maxS < 0.15) {
-            cmp = a.latestCreatedAt - b.latestCreatedAt;
-          } else {
-            cmp = sA - sB;
-          }
-          break;
-        }
-        case 'size':
-          cmp = a.totalBytes - b.totalBytes;
-          break;
-        case 'title':
-          cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
-          break;
-        case 'createdAt':
-        default:
-          cmp = a.latestCreatedAt - b.latestCreatedAt;
-          break;
-      }
-      return sortOrder === 'desc' ? -cmp : cmp;
-    });
-
-    return result;
-  }, [filteredTasks, sortBy, sortOrder]);
+  const groupedSeries = useMemo<GroupedSeries[]>(
+    () => groupSeries(filteredTasks, sortBy, sortOrder),
+    [filteredTasks, sortBy, sortOrder]
+  );
 
   const toggleExpandSeries = (title: string) => {
     setExpandedSeries((prev) => {
@@ -1508,8 +1279,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('pause', activeIds);
       fetchTasks();
       info(`已暂停「${seriesTasks[0]?.title}」的 ${res.affected} 个下载任务`);
-    } catch (err: any) {
-      error(`暂停失败: ${err.message || err}`);
+    } catch (err) {
+      error(`暂停失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -1522,8 +1293,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('resume', nonCompletedIds);
       fetchTasks();
       success(`已恢复「${seriesTasks[0]?.title}」的 ${res.affected} 个任务调度`);
-    } catch (err: any) {
-      error(`恢复失败: ${err.message || err}`);
+    } catch (err) {
+      error(`恢复失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -1536,8 +1307,8 @@ export const DownloadsPage: React.FC = () => {
       const res = await api.batchActionTasks('retry', failedIds);
       fetchTasks();
       info(`已将「${seriesTasks[0]?.title}」的 ${res.affected} 个失败分集重新加入调度队列`);
-    } catch (err: any) {
-      error(`重试失败分集出错: ${err.message || err}`);
+    } catch (err) {
+      error(`重试失败分集出错: ${getErrorMessage(err) || err}`);
     }
   };
 

@@ -18,6 +18,10 @@ import (
 // maxPlaylistBytes caps how much of a playlist response is read into memory.
 const maxPlaylistBytes = 8 << 20
 
+// maxSegments bounds a single playlist so a hostile source cannot force the
+// downloader to allocate millions of SegmentInfo entries and matching channels.
+const maxSegments = 100000
+
 // SegmentInfo contains information for downloading a single TS segment
 type SegmentInfo struct {
 	Index         int
@@ -173,6 +177,10 @@ func parseM3U8WithDepth(ctx context.Context, client *http.Client, m3u8URL string
 				binary.BigEndian.PutUint64(iv[8:], rawSegNum)
 			}
 
+			if segIdx >= maxSegments {
+				return nil, fmt.Errorf("playlist exceeds the maximum of %d segments", maxSegments)
+			}
+
 			playlist.Segments = append(playlist.Segments, SegmentInfo{
 				Index:         segIdx,
 				URL:           segURL,
@@ -225,11 +233,6 @@ func parseM3U8WithDepth(ctx context.Context, client *http.Client, m3u8URL string
 	}
 
 	return playlist, nil
-}
-
-func extractHighestVariant(baseURL *url.URL, content string) (string, error) {
-	variantURL, _, err := extractHighestVariantWithAudio(baseURL, content)
-	return variantURL, err
 }
 
 func extractHighestVariantWithAudio(baseURL *url.URL, content string) (string, string, error) {

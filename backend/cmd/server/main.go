@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -45,18 +46,36 @@ func loadDotEnv(paths ...string) {
 					(strings.HasPrefix(val, "'") && strings.HasSuffix(val, "'")) {
 					val = val[1 : len(val)-1]
 				}
-				// Do not overwrite existing environment variables set by host/container environment
-				if os.Getenv(key) == "" {
+				// Do not overwrite variables already present in the host/container
+				// environment. LookupEnv distinguishes "unset" from "set to empty",
+				// so an intentionally empty override is respected too.
+				if _, exists := os.LookupEnv(key); !exists {
 					_ = os.Setenv(key, val)
 				}
 			}
 		}
-		log.Printf("[Main] Loaded environment configurations from %s", p)
+		slog.Info("loaded environment configuration", "file", p)
 		break
 	}
 }
 
+// configureLogging sets the process-wide slog logger, honoring LOG_LEVEL
+// (debug|info|warn|error) while writing human-readable text to stderr.
+func configureLogging() {
+	level := slog.LevelInfo
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LOG_LEVEL"))) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+}
+
 func main() {
+	configureLogging()
 	log.Println("==================================================")
 	log.Println("  影视资源采集与下载聚合系统 (Ziyuan Aggregator)  ")
 	log.Println("==================================================")
@@ -76,21 +95,24 @@ func main() {
 
 	db, err := storage.InitDB(dbPath, jsonPath)
 	if err != nil {
-		log.Fatalf("[Main] Failed to initialize SQLite: %v", err)
+		slog.Error("failed to initialize SQLite", "error", err)
+		os.Exit(1)
 	}
 	defer db.Close()
-	log.Println("[Main] Database initialized successfully.")
+	slog.Info("database initialized successfully")
 
 	// Check and auto-detect optimal FFmpeg (built-in binary, FFMPEG_PATH, or system PATH)
 	settings, err := db.GetSettings()
 	if err == nil {
 		resolvedFFmpeg := downloader.ResolveFFmpegPath(settings.FFmpegPath)
 		if resolvedFFmpeg != "" {
-			log.Printf("[Main] Detected available FFmpeg at: %s", resolvedFFmpeg)
+			slog.Info("detected available ffmpeg", "path", resolvedFFmpeg)
 			settings.FFmpegPath = resolvedFFmpeg
-			_ = db.SaveSettings(settings)
+			if err := db.SaveSettings(settings); err != nil {
+				slog.Warn("failed to persist detected ffmpeg path", "error", err)
+			}
 		} else {
-			log.Println("[Main] Warning: FFmpeg not detected. Video merging will fall back to direct TS concat.")
+			slog.Warn("ffmpeg not detected; video merging will fall back to direct TS concat")
 		}
 	}
 
@@ -125,7 +147,7 @@ func main() {
 	// Run HTTP server in background
 	serverErr := make(chan error, 1)
 	go func() {
-		log.Printf("[Main] Server starting on http://localhost:%s\n", port)
+		slog.Info("server starting", "url", "http://localhost:"+port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
@@ -140,26 +162,26 @@ func main() {
 	case err := <-serverErr:
 		// Fall through to the normal cleanup instead of log.Fatalf, which would skip
 		// the deferred database close and leave active tasks unpersisted.
-		log.Printf("[Main] Server error: %v", err)
+		slog.Error("server error", "error", err)
 	}
 
-	log.Println("[Main] Shutting down server gracefully...")
+	slog.Info("shutting down server gracefully")
 
 	// 1. Shutdown HTTP server first to reject new requests and drain in-flight handlers
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("[Main] Server forced to shutdown: %v", err)
+		slog.Error("server forced to shutdown", "error", err)
 	} else {
-		log.Println("[Main] HTTP server stopped accepting connections.")
+		slog.Info("http server stopped accepting connections")
 	}
 
 	// 2. Pause active download tasks cleanly and persist state
 	manager.Shutdown()
-	log.Println("[Main] All active download tasks paused and saved.")
+	slog.Info("all active download tasks paused and saved")
 
-	log.Println("[Main] Server exited cleanly.")
+	slog.Info("server exited cleanly")
 }
 
 func startDailyMaintenance(db *storage.DB, mgr *downloader.Manager) {
@@ -182,7 +204,7 @@ func performDailyMaintenance(db *storage.DB, mgr *downloader.Manager) {
 	if mgr != nil {
 		cleaned, _, freedFormat, err := mgr.CleanTempDirs(false)
 		if err == nil && cleaned > 0 {
-			log.Printf("[AutoGC] Automatically cleaned %d orphaned temp directories, freed %s.", cleaned, freedFormat)
+			slog.Info("auto-cleaned orphaned temp directories", "dirs", cleaned, "freed", freedFormat)
 		}
 	}
 
@@ -190,17 +212,17 @@ func performDailyMaintenance(db *storage.DB, mgr *downloader.Manager) {
 	if db != nil {
 		deleted, err := db.CleanOldWatchHistory(90)
 		if err != nil {
-			log.Printf("[AutoGC] Warning: watch history cleanup failed: %v", err)
+			slog.Warn("watch history cleanup failed", "error", err)
 		} else if deleted > 0 {
-			log.Printf("[AutoGC] Cleaned %d expired watch history records (>90 days).", deleted)
+			slog.Info("cleaned expired watch history records", "count", deleted)
 		}
 		vacRes, err := db.VacuumDB()
 		if err != nil {
 			// A busy database makes VACUUM fail; staying silent hid a maintenance step
 			// that could otherwise be broken for weeks without anyone noticing.
-			log.Printf("[AutoGC] Warning: DB vacuum failed (will retry next cycle): %v", err)
+			slog.Warn("db vacuum failed; will retry next cycle", "error", err)
 		} else if vacRes.FreedBytes > 0 {
-			log.Printf("[AutoGC] Routine DB vacuum freed %s (database shrunk from %s to %s).", vacRes.FreedFormat, vacRes.SizeBeforeFormat, vacRes.SizeAfterFormat)
+			slog.Info("routine db vacuum completed", "freed", vacRes.FreedFormat, "before", vacRes.SizeBeforeFormat, "after", vacRes.SizeAfterFormat)
 		}
 	}
 }
@@ -212,7 +234,7 @@ func performAutoBackup(db *storage.DB) {
 	backupDir := filepath.Join(filepath.Dir(db.GetDBPath()), "backups")
 	// The snapshot contains password hashes and the JWT secret; keep it owner-only.
 	if err := os.MkdirAll(backupDir, 0700); err != nil {
-		log.Printf("[AutoBackup] Warning: cannot create backup dir: %v", err)
+		slog.Warn("cannot create backup dir", "error", err)
 		return
 	}
 
@@ -223,10 +245,12 @@ func performAutoBackup(db *storage.DB) {
 	}
 
 	if err := db.BackupTo(todayFile); err == nil {
-		_ = os.Chmod(todayFile, 0600)
-		log.Printf("[AutoBackup] Created daily snapshot: %s", todayFile)
+		if chmodErr := os.Chmod(todayFile, 0600); chmodErr != nil {
+			slog.Warn("failed to restrict backup file permissions", "file", todayFile, "error", chmodErr)
+		}
+		slog.Info("created daily snapshot", "file", todayFile)
 	} else {
-		log.Printf("[AutoBackup] Warning: snapshot failed: %v", err)
+		slog.Warn("snapshot failed", "error", err)
 	}
 
 	// Keep only the most recent 7 backups
@@ -241,7 +265,7 @@ func performAutoBackup(db *storage.DB) {
 		if len(backups) > 7 {
 			for _, old := range backups[:len(backups)-7] {
 				_ = os.Remove(old)
-				log.Printf("[AutoBackup] Rotated out old snapshot: %s", old)
+				slog.Info("rotated out old snapshot", "file", old)
 			}
 		}
 	}
@@ -252,18 +276,18 @@ func startPeriodicSourceHealthCheck(agg *crawler.Aggregator) {
 	time.AfterFunc(30*time.Second, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		log.Println("[HealthCheck] Running initial background ping for CMS sources...")
+		slog.Info("running initial background ping for CMS sources")
 		results := agg.TestAllSources(ctx)
-		log.Printf("[HealthCheck] Initial ping completed for %d sources.", len(results))
+		slog.Info("initial ping completed", "sources", len(results))
 	})
 
 	// Recurring ping every 12 hours
 	ticker := time.NewTicker(12 * time.Hour)
 	for range ticker.C {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		log.Println("[HealthCheck] Running scheduled 12-hour background ping for CMS sources...")
+		slog.Info("running scheduled 12-hour background ping")
 		results := agg.TestAllSources(ctx)
 		cancel()
-		log.Printf("[HealthCheck] Scheduled ping completed for %d sources.", len(results))
+		slog.Info("scheduled ping completed", "sources", len(results))
 	}
 }

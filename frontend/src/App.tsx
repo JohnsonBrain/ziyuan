@@ -141,7 +141,7 @@ export const AppContent: React.FC = () => {
 
   useEffect(() => {
     const activeTasksSet = activeTasksRef.current;
-    let refreshDebounceTimer: any = null;
+    let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleRefresh = () => {
       if (!userRef.current && !localStorage.getItem('zy_auth_token')) return;
@@ -214,7 +214,7 @@ export const AppContent: React.FC = () => {
       window.removeEventListener('zy_sse_reconnected', scheduleRefresh);
       unsubscribe();
     };
-  }, []);
+  }, [toastError, toastSuccess]);
 
   // If user logs out while on admin tab, switch to search. Wait until the session has
   // been verified: right after a reload "user" is still empty, so acting on !isAdmin
@@ -253,7 +253,7 @@ export const AppContent: React.FC = () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [toastError, toastSuccess]);
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">

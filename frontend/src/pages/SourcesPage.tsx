@@ -1,16 +1,20 @@
-import React, { useEffect, useState, useMemo, useRef } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useEffect,
+  useState,
+  useMemo,
+  useRef } from 'react';
 import {
   Server,
   Zap,
   Search,
   Plus,
-  Check,
   X,
   CheckSquare,
   Square,
   Power,
   PowerOff,
-  Filter,
   CheckCircle2,
   XCircle,
   ChevronLeft,
@@ -100,11 +104,11 @@ export const SourcesPage: React.FC = () => {
       const data = await api.getSources(false);
       setSources(data);
       setLoadFailed(false);
-    } catch (err: any) {
+    } catch (err) {
       // A failed load used to be console-only, so an expired session or a 500 looked
       // exactly like "there are no sources yet".
       setLoadFailed(true);
-      error('加载采集源列表失败: ' + (err?.message || err));
+      error('加载采集源列表失败: ' + (getErrorMessage(err) || err));
     } finally {
       setLoading(false);
     }
@@ -137,8 +141,8 @@ export const SourcesPage: React.FC = () => {
       } else {
         info('已停用该站点');
       }
-    } catch (err: any) {
-      error(`切换采集源状态失败: ${err.message || err}`);
+    } catch (err) {
+      error(`切换采集源状态失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -168,8 +172,8 @@ export const SourcesPage: React.FC = () => {
         info('当前没有探测超时的已启用站点');
       }
       fetchSources();
-    } catch (err: any) {
-      error(`批量停用离线源失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量停用离线源失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -185,8 +189,8 @@ export const SourcesPage: React.FC = () => {
       await api.batchToggleSources(slowIds, false);
       success(`已批量停用 ${slowIds.length} 个高延迟站点 (>${slowLatencyThreshold}ms)，全网聚合速度显著提升！`);
       fetchSources();
-    } catch (err: any) {
-      error(`停用高延迟源失败: ${err.message || err}`);
+    } catch (err) {
+      error(`停用高延迟源失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -223,8 +227,8 @@ export const SourcesPage: React.FC = () => {
         success(`已成功批量删除 ${ids.length} 个采集源`);
       }
       setDeleteConfirm(null);
-    } catch (err: any) {
-      error(`删除失败: ${err.message || err}`);
+    } catch (err) {
+      error(`删除失败: ${getErrorMessage(err) || err}`);
     } finally {
       setDeleteLoading(false);
     }
@@ -242,8 +246,8 @@ export const SourcesPage: React.FC = () => {
       );
       success(`已成功批量${enable ? '启用' : '禁用'} ${ids.length} 个采集站点！`);
       setSelectedIds(new Set());
-    } catch (err: any) {
-      error(`批量操作失败: ${err.message || err}`);
+    } catch (err) {
+      error(`批量操作失败: ${getErrorMessage(err) || err}`);
     } finally {
       setBatchOperating(false);
     }
@@ -339,8 +343,8 @@ export const SourcesPage: React.FC = () => {
       } else {
         error('采集站点响应超时或无法连接');
       }
-    } catch (err: any) {
-      error(`单站测速失败: ${err.message || err}`);
+    } catch (err) {
+      error(`单站测速失败: ${getErrorMessage(err) || err}`);
     } finally {
       setTestingSingleId(null);
     }
@@ -384,8 +388,8 @@ export const SourcesPage: React.FC = () => {
       // Slow browsers may not have started reading the blob yet at 1s.
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       success(`成功导出 ${data.length} 个采集源配置 JSON 文件`);
-    } catch (err: any) {
-      error(`导出失败: ${err.message || err}`);
+    } catch (err) {
+      error(`导出失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -413,8 +417,8 @@ export const SourcesPage: React.FC = () => {
         const res = await api.importSources(list);
         fetchSources();
         success(res.imported > 0 ? `成功导入/更新 ${res.imported} 个采集站点！` : '未发现可导入的有效源记录');
-      } catch (err: any) {
-        error(`解析导入文件失败: ${err.message || err}`);
+      } catch (err) {
+        error(`解析导入文件失败: ${getErrorMessage(err) || err}`);
       } finally {
         if (e.target) e.target.value = '';
       }
@@ -446,11 +450,12 @@ export const SourcesPage: React.FC = () => {
     return [...list].sort((a, b) => {
       let comparison = 0;
       switch (sortField) {
-        case 'latency':
+        case 'latency': {
           const latA = a.latencyMs > 0 ? a.latencyMs : 999999;
           const latB = b.latencyMs > 0 ? b.latencyMs : 999999;
           comparison = latA - latB;
           break;
+        }
         case 'resources':
           comparison = (a.totalResources || 0) - (b.totalResources || 0);
           break;

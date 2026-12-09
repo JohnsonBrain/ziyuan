@@ -1,7 +1,7 @@
 package api
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -134,7 +134,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	// failure must be reported instead of returning an empty token.
 	token, err := auth.GenerateToken(newUser, settings.JWTSecret, 7*24*time.Hour)
 	if err != nil {
-		log.Printf("[API] %s %s: 注册成功但签发登录凭据失败: %v", c.Request.Method, c.Request.URL.Path, err)
+		slog.Error("registration succeeded but signing credentials failed", "method", c.Request.Method, "path", c.Request.URL.Path, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "账号已创建成功，但自动登录失败，请返回登录页手动登录"})
 		return
 	}
@@ -292,6 +292,6 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		}
 		tokenErr = genErr
 	}
-	log.Printf("[API] %s %s: 密码已修改但签发新凭据失败: %v", c.Request.Method, c.Request.URL.Path, tokenErr)
+	slog.Error("password changed but signing new credentials failed", "method", c.Request.Method, "path", c.Request.URL.Path, "error", tokenErr)
 	c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "密码已修改，但新登录凭据签发失败，请重新登录"})
 }

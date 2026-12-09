@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -214,7 +214,7 @@ func (h *SettingsHandler) TestDirectory(c *gin.Context) {
 
 	// 1. Try to create the directory hierarchy
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		log.Printf("[API] %s %s: 创建目标目录 %s 失败: %v", c.Request.Method, c.Request.URL.Path, dir, err)
+		slog.Warn("failed to create target directory", "method", c.Request.Method, "path", c.Request.URL.Path, "dir", dir, "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
 			"message": "无法创建目标目录，请确认路径格式正确且运行账户拥有写入权限",
@@ -229,7 +229,7 @@ func (h *SettingsHandler) TestDirectory(c *gin.Context) {
 	// 2. Perform write probe: create a temporary probe file and delete it
 	probeFile := filepath.Join(dir, fmt.Sprintf(".zy_probe_%d.tmp", time.Now().UnixNano()))
 	if err := os.WriteFile(probeFile, []byte("write_probe_ok"), 0644); err != nil {
-		log.Printf("[API] %s %s: 目标目录 %s 写入探针失败: %v", c.Request.Method, c.Request.URL.Path, dir, err)
+		slog.Warn("failed to write probe in target directory", "method", c.Request.Method, "path", c.Request.URL.Path, "dir", dir, "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    400,
 			"message": "目标目录不可写，请检查运行账户对该目录的权限",

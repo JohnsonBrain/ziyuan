@@ -1,3 +1,4 @@
+import { getErrorMessage } from '../utils/error';
 import React, { useEffect, useState } from 'react';
 import {
   Settings,
@@ -64,12 +65,12 @@ export const SettingsPage: React.FC = () => {
       // Refresh system info card to sync readiness badge
       const info = await api.getSystemInfo();
       setSystemInfo(info);
-    } catch (err: any) {
+    } catch (err) {
       setFfmpegTestResult({
         success: false,
-        message: err.message || 'FFmpeg 执行失败，请检查路径',
+        message: getErrorMessage(err) || 'FFmpeg 执行失败，请检查路径',
       });
-      error(`FFmpeg 测试失败: ${err.message || err}`);
+      error(`FFmpeg 测试失败: ${getErrorMessage(err) || err}`);
     } finally {
       setTestingFFmpeg(false);
     }
@@ -97,12 +98,12 @@ export const SettingsPage: React.FC = () => {
       success('目录写入权限探测成功！');
       const info = await api.getSystemInfo();
       setSystemInfo(info);
-    } catch (err: any) {
+    } catch (err) {
       setDirTestResult({
         success: false,
-        message: err.message || '目录无写入权限或路径无效',
+        message: getErrorMessage(err) || '目录无写入权限或路径无效',
       });
-      error(`目录探测失败: ${err.message || err}`);
+      error(`目录探测失败: ${getErrorMessage(err) || err}`);
     } finally {
       setTestingDir(false);
     }
@@ -112,7 +113,7 @@ export const SettingsPage: React.FC = () => {
     try {
       const stats = await api.getTempStats();
       setTempStats(stats);
-    } catch (err: any) {
+    } catch (err) {
       console.warn('获取分片缓存统计失败:', err);
     }
   };
@@ -125,10 +126,10 @@ export const SettingsPage: React.FC = () => {
         if (tStats) setTempStats(tStats);
       })
       .catch((err) => {
-        error(`加载系统配置失败: ${err.message || err}`);
+        error(`加载系统配置失败: ${getErrorMessage(err) || err}`);
       })
       .finally(() => setLoading(false));
-  }, []);
+  }, [error]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,8 +142,8 @@ export const SettingsPage: React.FC = () => {
       // Refresh system info to reflect new downloadDir disk space if changed
       const info = await api.getSystemInfo();
       setSystemInfo(info);
-    } catch (err: any) {
-      error(`保存设置失败: ${err.message || err}`);
+    } catch (err) {
+      error(`保存设置失败: ${getErrorMessage(err) || err}`);
     } finally {
       setSaving(false);
     }
@@ -157,8 +158,8 @@ export const SettingsPage: React.FC = () => {
       await fetchTempStats();
       const newInfo = await api.getSystemInfo();
       setSystemInfo(newInfo);
-    } catch (err: any) {
-      error(`清理分片缓存失败: ${err.message || err}`);
+    } catch (err) {
+      error(`清理分片缓存失败: ${getErrorMessage(err) || err}`);
     } finally {
       setCleaningTemp(false);
     }
@@ -181,8 +182,8 @@ export const SettingsPage: React.FC = () => {
       );
       const newInfo = await api.getSystemInfo();
       setSystemInfo(newInfo);
-    } catch (err: any) {
-      error(`数据库整理失败: ${err.message || err}`);
+    } catch (err) {
+      error(`数据库整理失败: ${getErrorMessage(err) || err}`);
     } finally {
       setVacuuming(false);
     }
@@ -208,8 +209,8 @@ export const SettingsPage: React.FC = () => {
       // Slow browsers may not have started reading the blob yet at 1s.
       setTimeout(() => window.URL.revokeObjectURL(url), 60000);
       success('数据库热备份生成并下载成功！');
-    } catch (err: any) {
-      error(`导出数据库备份失败: ${err.message || err}`);
+    } catch (err) {
+      error(`导出数据库备份失败: ${getErrorMessage(err) || err}`);
     } finally {
       setBackingUp(false);
     }

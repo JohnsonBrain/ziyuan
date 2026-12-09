@@ -3,11 +3,17 @@ package crawler
 import (
 	"crypto/x509"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 )
+
+// maxInsecureFallbackHosts caps how many distinct hosts may be remembered as
+// "certificate broken, connect without verification". They are remembered for the
+// lifetime of the process, so an unbounded set would leak memory on hostile inputs.
+const maxInsecureFallbackHosts = 512
 
 // IsTLSCertificateError reports whether err was produced by TLS certificate verification.
 func IsTLSCertificateError(err error) bool {
@@ -32,23 +38,35 @@ func IsTLSCertificateError(err error) bool {
 type tlsFallbackTransport struct {
 	strict   *http.Transport
 	insecure *http.Transport
-	allowed  sync.Map
+	mu       sync.Mutex
+	allowed  map[string]struct{}
+	disabled bool
 }
 
 // NewTLSFallbackTransport wraps a certificate-verifying transport with an unverified
-// fallback that is only used for hosts whose certificate failed to validate.
+// fallback that is only used for hosts whose certificate failed to validate. Set
+// DISABLE_TLS_FALLBACK=true to reject such hosts outright instead of downgrading.
 func NewTLSFallbackTransport(strict, insecure *http.Transport) http.RoundTripper {
-	return &tlsFallbackTransport{strict: strict, insecure: insecure}
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("DISABLE_TLS_FALLBACK")))
+	return &tlsFallbackTransport{
+		strict:   strict,
+		insecure: insecure,
+		allowed:  make(map[string]struct{}),
+		disabled: v == "true" || v == "1",
+	}
 }
 
 func (t *tlsFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	host := req.URL.Hostname()
-	if _, ok := t.allowed.Load(host); ok {
+	t.mu.Lock()
+	_, ok := t.allowed[host]
+	t.mu.Unlock()
+	if ok {
 		return t.insecure.RoundTrip(req)
 	}
 
 	resp, err := t.strict.RoundTrip(req)
-	if err == nil || !IsTLSCertificateError(err) {
+	if err == nil || !IsTLSCertificateError(err) || t.disabled {
 		return resp, err
 	}
 	// Only retry when the request body can be replayed (all download requests are GET).
@@ -56,8 +74,18 @@ func (t *tlsFallbackTransport) RoundTrip(req *http.Request) (*http.Response, err
 		return resp, err
 	}
 
-	t.allowed.Store(host, struct{}{})
-	log.Printf("[TLS] Certificate verification failed for %s (%v); using an unverified connection for this host", host, err)
+	t.mu.Lock()
+	if len(t.allowed) >= maxInsecureFallbackHosts {
+		t.mu.Unlock()
+		slog.Warn("TLS certificate verification failed; insecure fallback host limit reached, refusing to downgrade",
+			"host", host, "error", err, "limit", maxInsecureFallbackHosts)
+		return resp, err
+	}
+	t.allowed[host] = struct{}{}
+	t.mu.Unlock()
+	slog.Warn("TLS certificate verification failed; using an unverified connection for this host",
+		"host", host, "error", err)
+
 	if req.GetBody != nil {
 		if body, bodyErr := req.GetBody(); bodyErr == nil {
 			req = req.Clone(req.Context())

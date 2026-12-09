@@ -1,4 +1,10 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useEffect,
+  useRef,
+  useState,
+  useMemo } from 'react';
 import Hls from 'hls.js';
 import {
   X,
@@ -10,7 +16,6 @@ import {
   SkipBack,
   Gauge,
   Maximize2,
-  Minimize2,
   PictureInPicture2,
   FastForward,
   Rewind,
@@ -20,12 +25,10 @@ import {
   Pause,
   Tv,
   HelpCircle,
-  Keyboard,
   Sliders,
   Languages,
   Subtitles,
   Camera,
-  Sparkles,
   ArrowUpDown,
   Lock,
   Unlock,
@@ -38,6 +41,7 @@ import {
 import { VideoDetail, Episode, AggregatedSource } from '../types';
 import { useToast } from './Toast';
 import { deduplicateSources } from '../utils/source';
+import { formatTime } from '../utils/format';
 import { parseEpisodeNum } from '../utils/episode';
 import { api } from '../services/api';
 import { PlayerHeader } from './player/PlayerHeader';
@@ -63,12 +67,6 @@ const ASPECT_RATIO_OPTIONS: { id: AspectRatioMode; label: string; title: string;
   { id: 'cover', label: '裁剪', title: '等比缩放裁切铺满', videoClass: 'w-full h-full object-cover' },
   { id: '4:3', label: '4:3', title: '强制 4:3 比例显示', videoClass: 'h-full aspect-[4/3] object-contain mx-auto' },
 ];
-
-const formatTime = (secs: number) => {
-  const m = Math.floor(secs / 60);
-  const s = Math.floor(secs % 60);
-  return `${m}:${s < 10 ? '0' : ''}${s}`;
-};
 
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   detail,
@@ -105,7 +103,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     text: string;
     icon: 'seek-fwd' | 'seek-bwd' | 'volume' | 'mute' | 'play' | 'pause' | 'brightness' | 'speed';
   } | null>(null);
-  const hudTimerRef = useRef<any>(null);
+  const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showHud = (
     text: string,
@@ -121,7 +119,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   // Double-tap / double-click seek animation ripple state
   const [seekRipple, setSeekRipple] = useState<'left' | 'right' | null>(null);
-  const seekRippleTimerRef = useRef<any>(null);
+  const seekRippleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const triggerSeekRipple = (side: 'left' | 'right') => {
     if (seekRippleTimerRef.current) clearTimeout(seekRippleTimerRef.current);
@@ -155,7 +153,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   // Long press for 2.0x playback speed gesture
   const [isLongPressingSpeed, setIsLongPressingSpeed] = useState(false);
   const prevRateBeforeLongPressRef = useRef<number>(1.0);
-  const longPressTimerRef = useRef<any>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (isScreenLocked) return;
@@ -195,7 +193,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       Math.hypot(touch.clientX - lastTap.x, touch.clientY - lastTap.y) < 40
     ) {
       if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
       }
       lastTapRef.current = null;
@@ -253,7 +251,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     if (Math.abs(deltaX) > 10 || Math.abs(deltaY) > 10) {
       if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
       }
     }
@@ -318,7 +316,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleTouchEnd = () => {
     if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
     }
     if (isLongPressingSpeed) {
@@ -355,7 +353,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleMouseUp = () => {
     if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
     }
     if (isLongPressingSpeed) {
@@ -455,7 +453,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const drawerActiveEpRef = useRef<HTMLButtonElement | null>(null);
 
   const filteredEpisodes = useMemo(() => {
-    let list = displayedEpisodes;
+    const list = displayedEpisodes;
     if (episodeSearch.trim()) {
       const q = episodeSearch.trim().toLowerCase();
       return list.filter(({ ep }) => ep.name.toLowerCase().includes(q));
@@ -586,7 +584,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   // Buffer stall watchdog for auto self-healing prompt
   const [bufferStallWarning, setBufferStallWarning] = useState<boolean>(false);
-  const stallTimerRef = useRef<any>(null);
+  const stallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleVideoWaiting = () => {
     if (stallTimerRef.current) clearTimeout(stallTimerRef.current);
@@ -624,7 +622,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     } catch (_) {}
     return 1.0;
   });
-  const [resumedTime, setResumedTime] = useState<number | null>(null);
+  const [, setResumedTime] = useState<number | null>(null);
 
   // Persistent volume and mute state
   const [volume, setVolume] = useState(() => {
@@ -903,8 +901,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         success(copied ? `已下载高清截图并复制到剪贴板！(${canvas.width}x${canvas.height})` : `已下载高清截图！(${canvas.width}x${canvas.height})`);
       }, 'image/png');
-    } catch (err: any) {
-      toastError(`截屏失败: ${err?.message || err}`);
+    } catch (err) {
+      toastError(`截屏失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -1031,12 +1029,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
     setVideoEpoch((epoch) => epoch + 1);
     info('当前线路为跨域外链，已自动关闭 Web Audio 音量增强以恢复原生音频');
-  }, [currentEp?.url, audioGainMultiplier, isCrossOriginSafe]);
+  }, [currentEp?.url, audioGainMultiplier, isCrossOriginSafe, info]);
 
   // Shortcut help modal & Episode drawer & Fullscreen
   const [showHelpModal, setShowHelpModal] = useState<boolean>(false);
   const [showEpisodeDrawer, setShowEpisodeDrawer] = useState<boolean>(false);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [, setIsFullscreen] = useState<boolean>(false);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -1075,7 +1073,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         : 1.0;
     try {
       if (!audioCtxRef.current) {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (AudioCtx) {
           const ctx = new AudioCtx();
           audioCtxRef.current = ctx;
@@ -1470,14 +1468,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const [nextEpCountdown, setNextEpCountdown] = useState<number | null>(null);
-  const countdownTimerRef = useRef<any>(null);
+  const countdownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasTriggeredEndRef = useRef<boolean>(false);
 
   // Reset countdown and end flag whenever active episode or playlist changes
   useEffect(() => {
     hasTriggeredEndRef.current = false;
     if (countdownTimerRef.current) {
-      clearTimeout(countdownTimerRef.current);
+      if (countdownTimerRef.current) clearTimeout(countdownTimerRef.current);
       countdownTimerRef.current = null;
     }
     setNextEpCountdown(null);
@@ -1522,7 +1520,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return () => {
       if (countdownTimerRef.current) clearTimeout(countdownTimerRef.current);
     };
-  }, [nextEpCountdown, currentEpIdx, activePlaylist]);
+  }, [nextEpCountdown, currentEpIdx, activePlaylist, success]);
 
   const proceedToNextEpisodeImmediately = () => {
     if (countdownTimerRef.current) clearTimeout(countdownTimerRef.current);
@@ -1722,9 +1720,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       } else {
         info('当前浏览器不支持画中画');
       }
-    } catch (err: any) {
+    } catch (err) {
       console.warn('PiP failed:', err);
-      info(`画中画切换失败: ${err.message || err}`);
+      info(`画中画切换失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -1854,7 +1852,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           handleTogglePiP();
           break;
 
-        case 'ArrowUp':
+        case 'ArrowUp': {
           e.preventDefault();
           const nextUp = Math.min(1.0, Number((video.volume + 0.1).toFixed(2)));
           video.volume = nextUp;
@@ -1867,8 +1865,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           } catch (_) {}
           info(`音量: ${Math.round(nextUp * 100)}%`);
           break;
+        }
 
-        case 'ArrowDown':
+        case 'ArrowDown': {
           e.preventDefault();
           const nextDown = Math.max(0, Number((video.volume - 0.1).toFixed(2)));
           video.volume = nextDown;
@@ -1878,6 +1877,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           } catch (_) {}
           info(`音量: ${Math.round(nextDown * 100)}%`);
           break;
+        }
 
         case 'KeyF':
           e.preventDefault();
@@ -2013,7 +2013,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     const handleGlobalMouseUp = () => {
       if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
       }
       if (isLongPressingSpeed) {

@@ -1,4 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useState,
+  useEffect,
+  useMemo } from 'react';
 import {
   X,
   Sparkles,
@@ -7,8 +12,6 @@ import {
   Server,
   AlertCircle,
   CheckCircle2,
-  ArrowRight,
-  Flame,
   Radio,
 } from 'lucide-react';
 import { DownloadTask, AggregatedVideo, VideoDetail, Episode, AggregatedSource } from '../types';
@@ -28,7 +31,7 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const { success, error, info } = useToast();
+  const { success, error } = useToast();
 
   const [loading, setLoading] = useState(true);
   const [candidateVideo, setCandidateVideo] = useState<AggregatedVideo | null>(null);
@@ -93,9 +96,9 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
             setSelectedSource(deduped.sources[0]);
           }
         }
-      } catch (err: any) {
+      } catch (err) {
         if (!cancelled) {
-          error(`搜索备用采集源失败: ${err.message || err}`);
+          error(`搜索备用采集源失败: ${getErrorMessage(err) || err}`);
         }
       } finally {
         if (!cancelled) {
@@ -108,7 +111,7 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [task.title, task.sourceName]);
+  }, [task.title, task.sourceName, error]);
 
   // Fetch playlist whenever selected source changes
   useEffect(() => {
@@ -146,9 +149,9 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
         }
 
         setSelectedEpisode(matched);
-      } catch (err: any) {
+      } catch (err) {
         if (!cancelled) {
-          error(`解析采集源剧集列表失败: ${err.message || err}`);
+          error(`解析采集源剧集列表失败: ${getErrorMessage(err) || err}`);
         }
       } finally {
         if (!cancelled) {
@@ -161,7 +164,7 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedSource, task.episode, targetEpNum]);
+  }, [selectedSource, task.episode, targetEpNum, error]);
 
   // Handle Execute Switch Source
   const handleConfirmSwitch = async () => {
@@ -178,8 +181,8 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
       success(`已成功切换至「${selectedSource.sourceName}」并重新启动下载调度！`);
       onSuccess();
       onClose();
-    } catch (err: any) {
-      error(`换源重试失败: ${err.message || err}`);
+    } catch (err) {
+      error(`换源重试失败: ${getErrorMessage(err) || err}`);
     } finally {
       setSwitching(false);
     }

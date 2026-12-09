@@ -64,8 +64,8 @@ echo.
 
 rem ---------------------------------------------------------
 rem 2. Always rebuild the backend from source when Go exists.
-rem    The repository ships a prebuilt server.exe which would
-rem    otherwise run stale code after source changes.
+rem    (No prebuilt binary is committed; always build from source
+rem    so the running server matches the current code.)
 rem ---------------------------------------------------------
 where go >nul 2>nul
 if errorlevel 1 goto no_go

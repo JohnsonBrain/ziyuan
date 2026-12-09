@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'info';
@@ -35,12 +35,15 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }, 3500);
   }, [removeToast]);
 
-  const value = {
-    toast: addToast,
-    success: (msg: string) => addToast(msg, 'success'),
-    error: (msg: string) => addToast(msg, 'error'),
-    info: (msg: string) => addToast(msg, 'info'),
-  };
+  // Stable identities so consumers can safely list these in effect dependency
+  // arrays without triggering re-runs on every provider render (e.g. a new toast).
+  const success = useCallback((msg: string) => addToast(msg, 'success'), [addToast]);
+  const error = useCallback((msg: string) => addToast(msg, 'error'), [addToast]);
+  const info = useCallback((msg: string) => addToast(msg, 'info'), [addToast]);
+  const value = useMemo(
+    () => ({ toast: addToast, success, error, info }),
+    [addToast, success, error, info]
+  );
 
   return (
     <ToastContext.Provider value={value}>

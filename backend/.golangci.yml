@@ -1,0 +1,15 @@
+version: "2"
+
+linters:
+  # errcheck flags idiomatic defer db.Close()/Rollback()/Sscanf everywhere; run it
+  # manually when auditing rather than as a blocking gate.
+  disable:
+    - errcheck
+  settings:
+    staticcheck:
+      checks:
+        - "SA*" # correctness checks only; skip ST/QF style suggestions
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

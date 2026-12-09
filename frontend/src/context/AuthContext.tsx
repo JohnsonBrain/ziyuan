@@ -1,3 +1,4 @@
+import { getErrorMessage } from '../utils/error';
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { User, AuthResponse } from '../types';
 import { api } from '../services/api';
@@ -14,8 +15,8 @@ interface AuthContextType {
   refreshUser: () => Promise<void>;
   showAuthModal: boolean;
   authModalMode: 'login' | 'register';
-  openLoginModal: (onSuccess?: (() => void) | React.MouseEvent | any) => void;
-  openRegisterModal: (onSuccess?: (() => void) | React.MouseEvent | any) => void;
+  openLoginModal: (onSuccess?: (() => void) | React.MouseEvent) => void;
+  openRegisterModal: (onSuccess?: (() => void) | React.MouseEvent) => void;
   closeAuthModal: () => void;
 }
 
@@ -39,13 +40,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
   const pendingCallbackRef = useRef<(() => void | Promise<void>) | null>(null);
 
-  const openLoginModal = (onSuccess?: (() => void) | React.MouseEvent | any) => {
+  const openLoginModal = (onSuccess?: (() => void) | React.MouseEvent) => {
     pendingCallbackRef.current = typeof onSuccess === 'function' ? onSuccess : null;
     setAuthModalMode('login');
     setShowAuthModal(true);
   };
 
-  const openRegisterModal = (onSuccess?: (() => void) | React.MouseEvent | any) => {
+  const openRegisterModal = (onSuccess?: (() => void) | React.MouseEvent) => {
     pendingCallbackRef.current = typeof onSuccess === 'function' ? onSuccess : null;
     setAuthModalMode('register');
     setShowAuthModal(true);
@@ -69,12 +70,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const u = await api.getCurrentUser();
       setUser(u);
       localStorage.setItem('zy_auth_user', JSON.stringify(u));
-    } catch (err: any) {
+    } catch (err) {
       // Only an explicit authentication/authorization rejection (401/403) should
       // destroy the local session. A network failure or a 5xx response (e.g. the
       // backend is still starting up or restarting) must NOT log the user out;
       // keep the cached profile and let the next request re-validate the token.
-      const status = typeof err?.status === 'number' ? err.status : 0;
+      const status = typeof (err as { status?: unknown }).status === 'number' ? (err as { status: number }).status : 0;
       if (status === 401 || status === 403) {
         console.warn('Auth token expired, invalid or account disabled:', err);
         localStorage.removeItem('zy_auth_token');
@@ -108,7 +109,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       window.removeEventListener('zy_auth_unauthorized', handleUnauthorized);
     };
-  }, []);
+  }, [error]);
 
   // Run any pending post-login action only after the new user has been committed and
   // children (e.g. SearchPage) have rendered with the updated auth context. This makes
@@ -137,8 +138,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setShowAuthModal(false);
       window.dispatchEvent(new CustomEvent('zy_auth_changed'));
       success(`欢迎回来，${res.user.username}！`);
-    } catch (err: any) {
-      error(`登录失败: ${err.message || err}`);
+    } catch (err) {
+      error(`登录失败: ${getErrorMessage(err) || err}`);
       throw err;
     }
   };
@@ -153,8 +154,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setShowAuthModal(false);
       window.dispatchEvent(new CustomEvent('zy_auth_changed'));
       success(`注册成功！已为您自动登录为 ${res.user.role === 'admin' ? '系统管理员' : '普通用户'}`);
-    } catch (err: any) {
-      error(`注册失败: ${err.message || err}`);
+    } catch (err) {
+      error(`注册失败: ${getErrorMessage(err) || err}`);
       throw err;
     }
   };

@@ -1,11 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useState,
+  useEffect } from 'react';
 import {
   X,
   ArrowUp,
   ArrowDown,
   Film,
   Layers,
-  CheckCircle2,
   Loader2,
   Sparkles,
   Trash2,
@@ -179,8 +182,8 @@ export const MergeEpisodesModal: React.FC<MergeEpisodesModalProps> = ({
       success(`成功将 ${orderedTasks.length} 集合并为单个视频：${outputName}`);
       onSuccess();
       onClose();
-    } catch (err: any) {
-      error(`合并失败: ${err.message || err}`);
+    } catch (err) {
+      error(`合并失败: ${getErrorMessage(err) || err}`);
     } finally {
       setMerging(false);
     }

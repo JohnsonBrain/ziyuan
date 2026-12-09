@@ -1,4 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useState,
+  useEffect,
+  useCallback } from 'react';
 import {
   X,
   Lock,
@@ -6,7 +11,6 @@ import {
   Shield,
   Sparkles,
   KeyRound,
-  Check,
   AlertCircle,
   Loader2,
   Eye,
@@ -117,8 +121,8 @@ export const AuthModal: React.FC = () => {
       setPassword('');
       setConfirmPassword('');
       setCaptchaCode('');
-    } catch (err: any) {
-      setLocalError(err.message || '操作失败');
+    } catch (err) {
+      setLocalError(getErrorMessage(err) || '操作失败');
       if (mode === 'login') {
         fetchCaptcha();
       }

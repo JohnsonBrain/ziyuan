@@ -1,4 +1,9 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useEffect,
+  useState,
+  useMemo } from 'react';
 import {
   ShieldAlert,
   Users,
@@ -14,7 +19,6 @@ import {
   UserCheck,
   UserX,
   ShieldCheck,
-  User as UserIcon,
   Search,
   RefreshCw,
   Loader2,
@@ -55,7 +59,7 @@ export const AdminPage: React.FC = () => {
   const [users, setUsers] = useState<User[]>([]);
   const [healthReport, setHealthReport] = useState<SystemHealthReport | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
   // Users Filter & Search
@@ -91,8 +95,8 @@ export const AdminPage: React.FC = () => {
       if (hData) {
         setHealthReport(hData);
       }
-    } catch (err: any) {
-      error(`加载管理数据失败: ${err.message || err}`);
+    } catch (err) {
+      error(`加载管理数据失败: ${getErrorMessage(err) || err}`);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -105,8 +109,8 @@ export const AdminPage: React.FC = () => {
       const report = await api.getSystemHealth();
       setHealthReport(report);
       success('系统全维健康体检已完成');
-    } catch (err: any) {
-      error(`体检诊断失败: ${err.message || err}`);
+    } catch (err) {
+      error(`体检诊断失败: ${getErrorMessage(err) || err}`);
     } finally {
       setHealthLoading(false);
     }
@@ -158,8 +162,8 @@ export const AdminPage: React.FC = () => {
       } else {
         info(`已禁用用户「${targetUser.username}」`);
       }
-    } catch (err: any) {
-      error(err.message || '切换状态失败');
+    } catch (err) {
+      error(getErrorMessage(err) || '切换状态失败');
     }
   };
 
@@ -172,8 +176,8 @@ export const AdminPage: React.FC = () => {
         prev.map((u) => (u.id === targetUser.id ? { ...u, role: nextRole } : u))
       );
       success(`已将用户「${targetUser.username}」角色更改为 ${nextRole === 'admin' ? '系统管理员' : '普通用户'}`);
-    } catch (err: any) {
-      error(err.message || '更改权限失败');
+    } catch (err) {
+      error(getErrorMessage(err) || '更改权限失败');
     }
   };
 
@@ -190,8 +194,8 @@ export const AdminPage: React.FC = () => {
       setUsers((prev) => prev.filter((u) => u.id !== deleteTargetUser.id));
       success(`已删除用户「${deleteTargetUser.username}」`);
       setDeleteTargetUser(null);
-    } catch (err: any) {
-      error(err.message || '删除用户失败');
+    } catch (err) {
+      error(getErrorMessage(err) || '删除用户失败');
     } finally {
       setDeleteLoading(false);
     }
@@ -211,8 +215,8 @@ export const AdminPage: React.FC = () => {
       setNewUsername('');
       setNewPassword('');
       setNewRole('user');
-    } catch (err: any) {
-      error(err.message || '创建用户失败');
+    } catch (err) {
+      error(getErrorMessage(err) || '创建用户失败');
     } finally {
       setAddLoading(false);
     }
@@ -229,8 +233,8 @@ export const AdminPage: React.FC = () => {
       success(`已成功重置用户「${resetTargetUser.username}」的密码`);
       setResetTargetUser(null);
       setResetPasswordVal('');
-    } catch (err: any) {
-      error(err.message || '重置密码失败');
+    } catch (err) {
+      error(getErrorMessage(err) || '重置密码失败');
     } finally {
       setResetLoading(false);
     }

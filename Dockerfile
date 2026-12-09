@@ -13,7 +13,7 @@ RUN npm run build
 # ==========================================
 # 阶段 2: 后端多架构交叉构建 (Golang + Gin)
 # ==========================================
-FROM --platform=$BUILDPLATFORM golang:alpine AS backend-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS backend-builder
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /app/backend

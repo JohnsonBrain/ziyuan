@@ -1,3 +1,4 @@
+import { getErrorMessage } from '../utils/error';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, Download, CheckSquare, Square, Layers, CheckCircle2, Radio, Loader2, Check, ArrowUpDown } from 'lucide-react';
 import { VideoDetail, Episode, AggregatedSource, DownloadTask, TaskStatus } from '../types';
@@ -259,12 +260,12 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
     try {
       await onSubmit(detail.vodName, detail.sourceName, episodesToDownload, autoMerge);
       setSuccess(true);
-    } catch (err: any) {
-      if (err?.message === 'AUTH_REQUIRED') {
+    } catch (err) {
+      if (getErrorMessage(err) === 'AUTH_REQUIRED') {
         // Guest user login modal triggered; do not show error toast or success screen
         return;
       }
-      toastError(`提交下载任务失败: ${err?.message || err}`);
+      toastError(`提交下载任务失败: ${getErrorMessage(err) || err}`);
     } finally {
       setLoading(false);
     }

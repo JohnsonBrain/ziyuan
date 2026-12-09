@@ -1,4 +1,11 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import {
+  getErrorMessage } from '../utils/error';
+import React,
+  { useState,
+  useMemo,
+  useEffect,
+  useRef,
+  useCallback } from 'react';
 import {
   Search,
   Loader2,
@@ -16,11 +23,9 @@ import {
   X,
   Flame,
   CornerDownLeft,
-  Zap,
   Bookmark,
   Server,
   RefreshCw,
-  Play,
 } from 'lucide-react';
 import { AggregatedVideo, VideoDetail, Episode, AggregatedSource, DownloadTask, WatchHistory } from '../types';
 import { api } from '../services/api';
@@ -234,7 +239,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     } catch {
       setFavorites([]);
     }
-  }, [user?.id]);
+  }, [user?.id, success]);
 
   const favoriteTitles = useMemo(() => new Set(favorites.map((f) => f.title)), [favorites]);
 
@@ -336,7 +341,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     try {
       const list = await api.getWatchHistory(100);
       setWatchHistoryList(list || []);
-    } catch (err: any) {
+    } catch (err) {
       console.warn('Failed to load watch history:', err);
     } finally {
       setWatchHistoryLoading(false);
@@ -366,8 +371,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
         prev.filter((item) => item.id !== id && (!targetTitle || item.videoTitle.trim().toLowerCase() !== targetTitle))
       );
       info('已删除该部影视观看历史');
-    } catch (err: any) {
-      error(`删除失败: ${err.message || err}`);
+    } catch (err) {
+      error(`删除失败: ${getErrorMessage(err) || err}`);
     }
   };
 
@@ -382,8 +387,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       setWatchHistoryList([]);
       setShowClearHistoryConfirm(false);
       success('已清空全部观看历史记录');
-    } catch (err: any) {
-      error(`清空失败: ${err.message || err}`);
+    } catch (err) {
+      error(`清空失败: ${getErrorMessage(err) || err}`);
     } finally {
       setClearingHistory(false);
     }
@@ -418,8 +423,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       const detail = await fetchVideoDetailWithFallback(targetVideo);
       setPlayingInitialEp({ name: item.episodeName, url: '' });
       setPlayingDetail(detail);
-    } catch (err: any) {
-      error(`无法加载播放线路: ${err.message || err}`);
+    } catch (err) {
+      error(`无法加载播放线路: ${getErrorMessage(err) || err}`);
     } finally {
       setDetailLoading(false);
     }
@@ -687,12 +692,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
           if (titleMap.size > 0) {
             info('部分采集源响应异常，当前结果可能不完整');
           } else {
-            error(`搜索失败: ${err.message || '上游采集源响应异常，请稍后重试'}`);
+            error(`搜索失败: ${getErrorMessage(err) || '上游采集源响应异常，请稍后重试'}`);
           }
         },
       });
-    } catch (err: any) {
-      if (err.name === 'AbortError' || controller.signal.aborted) {
+    } catch (err) {
+      if ((err instanceof Error && err.name === 'AbortError') || controller.signal.aborted) {
         return;
       }
       // Fallback to traditional single-shot search
@@ -710,9 +715,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
         } else {
           info('未搜索到匹配结果');
         }
-      } catch (fallbackErr: any) {
-        if (fallbackErr.name !== 'AbortError' && !controller.signal.aborted) {
-          error(`搜索失败: ${fallbackErr.message || fallbackErr}`);
+      } catch (fallbackErr) {
+        if (!(fallbackErr instanceof Error && fallbackErr.name === 'AbortError') && !controller.signal.aborted) {
+          error(`搜索失败: ${getErrorMessage(fallbackErr) || fallbackErr}`);
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -781,8 +786,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
         setResults(merged);
         success(`第 ${nextPage} 页加载完成，新增 ${addedCount} 部影视，聚合源线路已同步更新`);
       }
-    } catch (err: any) {
-      error(`抓取更多聚合数据失败: ${err.message || err}`);
+    } catch (err) {
+      error(`抓取更多聚合数据失败: ${getErrorMessage(err) || err}`);
     } finally {
       setLoadingMoreUpstream(false);
     }
@@ -797,7 +802,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       ? [targetSource, ...cleanSources.filter((s) => s.sourceId !== targetSource.sourceId || String(s.vodId) !== String(targetSource.vodId))]
       : cleanSources;
 
-    let lastError: any = null;
+    let lastError: unknown = null;
     for (let i = 0; i < candidateSources.length; i++) {
       const src = candidateSources[i];
       try {
@@ -808,12 +813,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
           }
           return detail;
         }
-      } catch (err: any) {
+      } catch (err) {
         lastError = err;
         console.warn(`Source ${src.sourceName} failed:`, err);
       }
     }
-    throw new Error(lastError ? (lastError.message || String(lastError)) : '所有聚合线路均未响应');
+    throw new Error(lastError ? getErrorMessage(lastError) : '所有聚合线路均未响应');
   };
 
   const handleOpenPlay = useCallback(async (video: AggregatedVideo, specificSource?: AggregatedSource) => {
@@ -832,8 +837,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     try {
       const detail = await fetchVideoDetailWithFallback(cleanVideo, specificSource);
       setPlayingDetail(detail);
-    } catch (err: any) {
-      error(`加载播放线路失败: ${err.message || err}`);
+    } catch (err) {
+      error(`加载播放线路失败: ${getErrorMessage(err) || err}`);
     } finally {
       setDetailLoading(false);
     }
@@ -858,8 +863,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       ]);
       setExistingTasks(tasks || []);
       setDownloadDetail(detail);
-    } catch (err: any) {
-      error(`加载下载资源失败: ${err.message || err}`);
+    } catch (err) {
+      error(`加载下载资源失败: ${getErrorMessage(err) || err}`);
     } finally {
       setDetailLoading(false);
     }
@@ -877,8 +882,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
         setDownloadDetail(detail);
       }
       success(`已切换至采集源「${source.sourceName}」`);
-    } catch (err: any) {
-      error(`切换线路失败: ${err.message || err}`);
+    } catch (err) {
+      error(`切换线路失败: ${getErrorMessage(err) || err}`);
     } finally {
       setDetailLoading(false);
     }

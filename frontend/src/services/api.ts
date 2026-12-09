@@ -37,7 +37,7 @@ export const getAuthHeaders = (): Record<string, string> => {
 // logged in.
 const responseTokens = new WeakMap<Response, string | null>();
 
-const checkAuthError = (res: Response, json: any) => {
+const checkAuthError = (res: Response, json: { code?: number; message?: string }) => {
   if (res.status === 401 || (json && json.code === 401)) {
     // Only dispatch zy_auth_unauthorized if the user actually had a stored token that was rejected,
     // avoiding popping up expired login modal on unauthenticated guest visits.
@@ -82,7 +82,7 @@ class SSEClientManager {
   private listeners: Set<(event: DownloadEvent) => void> = new Set();
   private currentToken: string | null = null;
   private lastProbeTime = 0;
-  private reconnectTimer: any = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connecting = false;
   // Tracks whether this manager has ever successfully connected. On every subsequent
   // (re)open we notify the app so it can re-fetch task state missed while offline.
@@ -260,149 +260,69 @@ if (typeof window !== 'undefined') {
   });
 }
 
+// Unified JSON request helper: attaches auth headers, parses the envelope and
+// normalizes 401 handling, so individual endpoints only describe their payload.
+async function request<T>(path: string, init: RequestInit = {}, fallbackError = '请求失败'): Promise<T> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    ...init,
+    headers: { ...getAuthHeaders(), ...(init.headers as Record<string, string> | undefined) },
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.code !== 200) {
+    checkAuthError(res, json);
+    const error = new Error(json.message || `${fallbackError} (${res.status})`) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
+  }
+  return json.data as T;
+}
+
 export const api = {
   // Sources (Admin Only)
   async getSources(onlyEnabled = false): Promise<Source[]> {
-    const res = await fetch(`${BASE_URL}/sources?only_enabled=${onlyEnabled}`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取采集源失败 (${res.status})`);
-    }
-    return json.data || [];
+    return (
+      (await request<Source[]>(`/sources?only_enabled=${onlyEnabled}`, {}, '获取采集源失败')) || []
+    );
   },
 
   async toggleSource(id: string, enabled: boolean): Promise<void> {
-    const res = await fetch(`${BASE_URL}/sources/${id}/toggle`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ enabled }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `操作失败 (${res.status})`);
-    }
+    await request<void>(`/sources/${id}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }, '操作失败');
   },
 
   async batchToggleSources(ids: string[], enabled: boolean): Promise<void> {
-    const res = await fetch(`${BASE_URL}/sources/batch-toggle`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ ids, enabled }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `批量操作失败 (${res.status})`);
-    }
+    await request<void>(`/sources/batch-toggle`, { method: 'POST', body: JSON.stringify({ ids, enabled }) }, '批量操作失败');
   },
 
   async testSources(): Promise<Record<string, number>> {
-    const res = await fetch(`${BASE_URL}/sources/test`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `测速失败 (${res.status})`);
-    }
-    return json.data || {};
+    return (await request<Record<string, number>>(`/sources/test`, { method: 'POST' }, '测速失败')) || {};
   },
 
   async testSource(id: string): Promise<{ id: string; latencyMs: number; totalResources: number }> {
-    const res = await fetch(`${BASE_URL}/sources/${encodeURIComponent(id)}/test`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `单站测速失败 (${res.status})`);
-    }
-    return json.data;
+    return request(`/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }, '单站测速失败');
   },
 
   async addSource(src: Partial<Source>): Promise<Source> {
-    const res = await fetch(`${BASE_URL}/sources`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(src),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `添加采集源失败 (${res.status})`);
-    }
-    return json.data;
+    return request<Source>(`/sources`, { method: 'POST', body: JSON.stringify(src) }, '添加采集源失败');
   },
 
   async exportSources(): Promise<Source[]> {
-    const res = await fetch(`${BASE_URL}/sources/export`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `导出采集源失败 (${res.status})`);
-    }
-    return json.data || [];
+    return (await request<Source[]>(`/sources/export`, {}, '导出采集源失败')) || [];
   },
 
   async importSources(sources: Source[]): Promise<{ imported: number; total: number }> {
-    const res = await fetch(`${BASE_URL}/sources/import`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(sources),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `导入采集源失败 (${res.status})`);
-    }
-    return json.data;
+    return request(`/sources/import`, { method: 'POST', body: JSON.stringify(sources) }, '导入采集源失败');
   },
 
   async deleteSource(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/sources/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `删除采集源失败 (${res.status})`);
-    }
+    await request<void>(`/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }, '删除采集源失败');
   },
 
   async batchDeleteSources(ids: string[]): Promise<{ count: number }> {
-    const res = await fetch(`${BASE_URL}/sources/batch-delete`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ ids }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `批量删除采集源失败 (${res.status})`);
-    }
-    return json.data;
+    return request(`/sources/batch-delete`, { method: 'POST', body: JSON.stringify({ ids }) }, '批量删除采集源失败');
   },
 
   async disableOfflineSources(): Promise<{ disabledCount: number }> {
-    const res = await fetch(`${BASE_URL}/sources/disable-offline`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `停用离线源失败 (${res.status})`);
-    }
-    return json.data;
+    return request(`/sources/disable-offline`, { method: 'POST' }, '停用离线源失败');
   },
 
   // Search & Detail
@@ -419,13 +339,9 @@ export const api = {
     if (sourceIds.length > 0) {
       params.set('sources', sourceIds.join(','));
     }
-    const res = await fetch(`${BASE_URL}/search?${params.toString()}`, { signal });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `搜索请求失败 (${res.status})`);
-    }
-    return json.data || { total: 0, results: [] };
+    return (
+      (await request<{ total: number; results: AggregatedVideo[] }>(`/search?${params.toString()}`, { signal }, '搜索请求失败')) || { total: 0, results: [] }
+    );
   },
 
   async searchVideosStream(
@@ -527,13 +443,7 @@ export const api = {
   },
 
   async getVideoDetail(sourceId: string, vodId: string | number): Promise<VideoDetail> {
-    const res = await fetch(`${BASE_URL}/detail?source_id=${encodeURIComponent(sourceId)}&vod_id=${encodeURIComponent(vodId)}`);
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取资源详情失败 (${res.status})`);
-    }
-    return json.data;
+    return request<VideoDetail>(`/detail?source_id=${encodeURIComponent(sourceId)}&vod_id=${encodeURIComponent(vodId)}`, {}, '获取资源详情失败');
   },
 
   // Downloads
@@ -541,15 +451,7 @@ export const api = {
   // Authorization header to media requests, so /downloads URLs carry this short-lived,
   // media-only token instead of the long-lived session JWT.
   async getMediaToken(): Promise<{ token: string; expiresAt: number; expiresIn: number }> {
-    const res = await fetch(`${BASE_URL}/download/media-token`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取媒体访问凭据失败 (${res.status})`);
-    }
-    return json.data;
+    return request<{ token: string; expiresAt: number; expiresIn: number }>(`/download/media-token`, {}, '获取媒体访问凭据失败');
   },
 
   async createDownloadTasks(title: string, sourceName: string, episodes: Episode[], autoMerge?: boolean): Promise<DownloadTask[]> {
@@ -615,15 +517,7 @@ export const api = {
   },
 
   async getDownloadTask(id: string): Promise<DownloadTask> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${encodeURIComponent(id)}`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取任务详情失败 (${res.status})`);
-    }
-    return json.data;
+    return request<DownloadTask>(`/download/tasks/${encodeURIComponent(id)}`, {}, '获取任务详情失败');
   },
 
   async getDownloadTasksPaged(options: {
@@ -669,15 +563,12 @@ export const api = {
     downloadDir?: string;
     maxDownloadSpeedMB?: number;
   }> {
-    const res = await fetch(`${BASE_URL}/download/disk-space`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '获取磁盘空间信息失败');
-    }
-    return json.data;
+    return request<{
+      diskSpace: DiskSpaceInfo;
+      minFreeDiskGB?: number;
+      downloadDir?: string;
+      maxDownloadSpeedMB?: number;
+    }>(`/download/disk-space`, {}, '获取磁盘空间信息失败');
   },
 
   async batchActionTasks(
@@ -685,122 +576,46 @@ export const api = {
     taskIds?: string[],
     deleteFile = false
   ): Promise<{ action: string; affected: number }> {
-    const res = await fetch(`${BASE_URL}/download/tasks/batch-action`, {
+    return request<{ action: string; affected: number }>(`/download/tasks/batch-action`, {
       method: 'POST',
-      headers: getAuthHeaders(),
       body: JSON.stringify({
         action,
         taskIds: taskIds && taskIds.length > 0 ? taskIds : undefined,
         deleteFile,
       }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `批量操作失败 (${res.status})`);
-    }
-    return json.data;
+    }, '批量操作失败');
   },
 
   async pauseTask(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${id}/pause`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `暂停任务失败 (${res.status})`);
-    }
+    await request<void>(`/download/tasks/${id}/pause`, { method: 'POST' }, '暂停任务失败');
   },
 
   async resumeTask(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${id}/resume`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `恢复任务失败 (${res.status})`);
-    }
+    await request<void>(`/download/tasks/${id}/resume`, { method: 'POST' }, '恢复任务失败');
   },
 
   async retryTask(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${id}/retry`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `重试任务失败 (${res.status})`);
-    }
+    await request<void>(`/download/tasks/${id}/retry`, { method: 'POST' }, '重试任务失败');
   },
 
   async topTask(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${id}/top`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `置顶任务失败 (${res.status})`);
-    }
+    await request<void>(`/download/tasks/${id}/top`, { method: 'POST' }, '置顶任务失败');
   },
 
   async switchTaskSource(id: string, sourceName: string, sourceUrl: string): Promise<DownloadTask> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${id}/switch-source`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ sourceName, sourceUrl }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `切换采集源失败 (${res.status})`);
-    }
-    return json.data;
+    return request<DownloadTask>(`/download/tasks/${id}/switch-source`, { method: 'POST', body: JSON.stringify({ sourceName, sourceUrl }) }, '切换采集源失败');
   },
 
   async deleteTask(id: string, deleteFile = false): Promise<void> {
-    const res = await fetch(`${BASE_URL}/download/tasks/${id}?delete_file=${deleteFile}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `删除任务失败 (${res.status})`);
-    }
+    await request<void>(`/download/tasks/${id}?delete_file=${deleteFile}`, { method: 'DELETE' }, '删除任务失败');
   },
 
   async mergeEpisodes(title: string, taskIds: string[], outputName?: string): Promise<DownloadTask> {
-    const res = await fetch(`${BASE_URL}/download/merge-episodes`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ title, taskIds, outputName }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `合并剧集失败 (${res.status})`);
-    }
-    return json.data;
+    return request<DownloadTask>(`/download/merge-episodes`, { method: 'POST', body: JSON.stringify({ title, taskIds, outputName }) }, '合并剧集失败');
   },
 
   async openTaskFolder(taskId: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/download/open-folder`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ taskId }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '打开文件位置失败');
-    }
+    await request<void>(`/download/open-folder`, { method: 'POST', body: JSON.stringify({ taskId }) }, '打开文件位置失败');
   },
 
   // SSE Subscription with singleton connection and authentication
@@ -814,42 +629,17 @@ export const api = {
 
   // Settings (Admin Only)
   async getSettings(): Promise<Settings> {
-    const res = await fetch(`${BASE_URL}/settings`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取系统设置失败 (${res.status})`);
-    }
-    return json.data;
+    return request<Settings>(`/settings`, {}, '获取系统设置失败');
   },
 
   async updateSettings(settings: Settings): Promise<void> {
-    const res = await fetch(`${BASE_URL}/settings`, {
-      method: 'PUT',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(settings),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `更新系统设置失败 (${res.status})`);
-    }
+    await request<void>(`/settings`, { method: 'PUT', body: JSON.stringify(settings) }, '更新系统设置失败');
   },
 
   async testFFmpeg(ffmpegPath: string): Promise<{ valid: boolean; version?: string; resolvedPath?: string }> {
-    const res = await fetch(`${BASE_URL}/settings/test-ffmpeg`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ ffmpegPath }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `测试 FFmpeg 失败 (${res.status})`);
-    }
-    return json.data || { valid: true };
+    return (
+      (await request<{ valid: boolean; version?: string; resolvedPath?: string }>(`/settings/test-ffmpeg`, { method: 'POST', body: JSON.stringify({ ffmpegPath }) }, '测试 FFmpeg 失败')) || { valid: true }
+    );
   },
 
   async testDirectory(directory: string): Promise<{
@@ -859,41 +649,23 @@ export const api = {
     availableFormat?: string;
     message?: string;
   }> {
-    const res = await fetch(`${BASE_URL}/settings/test-dir`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ directory }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `测试目录权限失败 (${res.status})`);
-    }
-    return json.data || { valid: true, path: directory };
+    return (
+      (await request<{
+        valid: boolean;
+        path: string;
+        absPath?: string;
+        availableFormat?: string;
+        message?: string;
+      }>(`/settings/test-dir`, { method: 'POST', body: JSON.stringify({ directory }) }, '测试目录权限失败')) || { valid: true, path: directory }
+    );
   },
 
   async getSystemInfo(): Promise<SystemInfo> {
-    const res = await fetch(`${BASE_URL}/system/info`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取运行环境信息失败 (${res.status})`);
-    }
-    return json.data;
+    return request<SystemInfo>(`/system/info`, {}, '获取运行环境信息失败');
   },
 
   async getTempStats(): Promise<TempStats> {
-    const res = await fetch(`${BASE_URL}/system/temp-stats`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `获取临时分片统计失败 (${res.status})`);
-    }
-    return json.data;
+    return request<TempStats>(`/system/temp-stats`, {}, '获取临时分片统计失败');
   },
 
   async cleanTemp(cleanAll = false): Promise<{
@@ -903,17 +675,14 @@ export const api = {
     freedBytes?: number;
     freedFormat?: string;
   }> {
-    const res = await fetch(`${BASE_URL}/system/clean-temp`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ cleanAll }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `清理临时分片缓存失败 (${res.status})`);
-    }
-    const data = json.data || {};
+    const data =
+      (await request<{
+        cleanedFolders?: number;
+        cleanedBytes?: number;
+        cleanedFormat?: string;
+        freedBytes?: number;
+        freedFormat?: string;
+      }>(`/system/clean-temp`, { method: 'POST', body: JSON.stringify({ cleanAll }) }, '清理临时分片缓存失败')) || {};
     return {
       cleanedFolders: data.cleanedFolders || 0,
       cleanedBytes: data.cleanedBytes ?? data.freedBytes ?? 0,
@@ -924,182 +693,63 @@ export const api = {
   },
 
   async vacuumDatabase(): Promise<VacuumResult> {
-    const res = await fetch(`${BASE_URL}/system/vacuum`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `数据库整理压缩失败 (${res.status})`);
-    }
-    return json.data;
+    return request<VacuumResult>(`/system/vacuum`, { method: 'POST' }, '数据库整理压缩失败');
   },
 
   // Auth
   async getCaptcha(): Promise<{ captchaId: string; captchaSvg: string }> {
-    const res = await fetch(`${BASE_URL}/auth/captcha`);
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      throw new Error(json.message || '获取验证码失败');
-    }
-    return json.data;
+    return request(`/auth/captcha`, {}, '获取验证码失败');
   },
 
   async register(username: string, password: string): Promise<AuthResponse> {
-    const res = await fetch(`${BASE_URL}/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      throw new Error(json.message || `注册失败 (${res.status})`);
-    }
-    return json.data;
+    return request<AuthResponse>(`/auth/register`, { method: 'POST', body: JSON.stringify({ username, password }) }, '注册失败');
   },
 
   async login(username: string, password: string, captchaId = '', captchaCode = ''): Promise<AuthResponse> {
-    const res = await fetch(`${BASE_URL}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password, captchaId, captchaCode }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      throw new Error(json.message || `登录失败 (${res.status})`);
-    }
-    return json.data;
+    return request<AuthResponse>(`/auth/login`, { method: 'POST', body: JSON.stringify({ username, password, captchaId, captchaCode }) }, '登录失败');
   },
 
   async getCurrentUser(): Promise<User> {
-    const res = await fetch(`${BASE_URL}/auth/me`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      const err: any = new Error(json.message || `获取用户信息失败 (${res.status})`);
-      err.status = res.status;
-      throw err;
-    }
-    return json.data;
+    return request<User>(`/auth/me`, {}, '获取用户信息失败');
   },
 
   async changePassword(oldPassword: string, newPassword: string): Promise<{ token?: string }> {
-    const res = await fetch(`${BASE_URL}/auth/password`, {
-      method: 'PUT',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ oldPassword, newPassword }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '修改密码失败');
-    }
-    return json.data || {};
+    return (
+      (await request<{ token?: string }>(`/auth/password`, { method: 'PUT', body: JSON.stringify({ oldPassword, newPassword }) }, '修改密码失败')) || {}
+    );
   },
 
   // Admin Management
   async getAdminStats(): Promise<AdminStats> {
-    const res = await fetch(`${BASE_URL}/admin/stats`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '获取统计信息失败');
-    }
-    return json.data;
+    return request<AdminStats>(`/admin/stats`, {}, '获取统计信息失败');
   },
 
   async getSystemHealth(): Promise<SystemHealthReport> {
-    const res = await fetch(`${BASE_URL}/admin/health`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '获取系统健康体检报告失败');
-    }
-    return json.data;
+    return request<SystemHealthReport>(`/admin/health`, {}, '获取系统健康体检报告失败');
   },
 
   async getAdminUsers(): Promise<User[]> {
-    const res = await fetch(`${BASE_URL}/admin/users`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '获取用户列表失败');
-    }
-    return json.data || [];
+    return (await request<User[]>(`/admin/users`, {}, '获取用户列表失败')) || [];
   },
 
   async createAdminUser(username: string, password: string, role: UserRole): Promise<User> {
-    const res = await fetch(`${BASE_URL}/admin/users`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ username, password, role }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '添加用户失败');
-    }
-    return json.data;
+    return request<User>(`/admin/users`, { method: 'POST', body: JSON.stringify({ username, password, role }) }, '添加用户失败');
   },
 
   async updateAdminUserStatus(id: string, status: number): Promise<void> {
-    const res = await fetch(`${BASE_URL}/admin/users/${id}/status`, {
-      method: 'PUT',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ status }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '更新用户状态失败');
-    }
+    await request<void>(`/admin/users/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) }, '更新用户状态失败');
   },
 
   async updateAdminUserRole(id: string, role: UserRole): Promise<void> {
-    const res = await fetch(`${BASE_URL}/admin/users/${id}/role`, {
-      method: 'PUT',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ role }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '更新用户角色失败');
-    }
+    await request<void>(`/admin/users/${id}/role`, { method: 'PUT', body: JSON.stringify({ role }) }, '更新用户角色失败');
   },
 
   async resetAdminUserPassword(id: string, newPassword: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/admin/users/${id}/reset-password`, {
-      method: 'PUT',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ newPassword }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '重置密码失败');
-    }
+    await request<void>(`/admin/users/${id}/reset-password`, { method: 'PUT', body: JSON.stringify({ newPassword }) }, '重置密码失败');
   },
 
   async deleteAdminUser(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/admin/users/${id}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '删除用户失败');
-    }
+    await request<void>(`/admin/users/${id}`, { method: 'DELETE' }, '删除用户失败');
   },
 
   async backupDatabase(): Promise<Blob> {
@@ -1121,27 +771,13 @@ export const api = {
 
   // Watch History
   async getWatchHistory(limit = 50): Promise<WatchHistory[]> {
-    const res = await fetch(`${BASE_URL}/history?limit=${limit}`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '获取观看历史失败');
-    }
-    return json.data || [];
+    return (await request<WatchHistory[]>(`/history?limit=${limit}`, {}, '获取观看历史失败')) || [];
   },
 
   async getVideoWatchHistory(title: string): Promise<WatchHistory[]> {
-    const res = await fetch(`${BASE_URL}/history/item?title=${encodeURIComponent(title)}`, {
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '获取剧集播放进度失败');
-    }
-    return json.data || [];
+    return (
+      (await request<WatchHistory[]>(`/history/item?title=${encodeURIComponent(title)}`, {}, '获取剧集播放进度失败')) || []
+    );
   },
 
   async saveWatchHistory(item: {
@@ -1152,17 +788,7 @@ export const api = {
     durationSeconds: number;
     poster?: string;
   }): Promise<WatchHistory> {
-    const res = await fetch(`${BASE_URL}/history`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(item),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '保存播放进度失败');
-    }
-    return json.data;
+    return request<WatchHistory>(`/history`, { method: 'POST', body: JSON.stringify(item) }, '保存播放进度失败');
   },
 
   async deleteWatchHistory(id: string): Promise<void> {
@@ -1181,14 +807,6 @@ export const api = {
   },
 
   async clearWatchHistory(): Promise<void> {
-    const res = await fetch(`${BASE_URL}/history`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || '清空历史记录失败');
-    }
+    await request<void>(`/history`, { method: 'DELETE' }, '清空历史记录失败');
   },
 };

@@ -1,7 +1,7 @@
 package api
 
 import (
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +17,7 @@ import (
 	"ziyuan-backend/internal/storage"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // isAllowedOrigin determines whether a client Origin is trusted for credentialed access
@@ -139,7 +140,15 @@ func redactedQuery(rawQuery string) string {
 	return values.Encode()
 }
 
-// RequestLogger logs method, path and status with credentials removed from the query.
+// requestIDHeader is echoed back to clients and included in structured logs so a single
+// request can be correlated across the access log and any internal error it triggered.
+const (
+	requestIDHeader = "X-Request-Id"
+	ctxRequestIDKey = "request_id"
+)
+
+// RequestLogger logs method, path and status with credentials removed from the query,
+// assigning (or propagating) a request id and emitting a structured log line.
 func RequestLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
@@ -148,16 +157,41 @@ func RequestLogger() gin.HandlerFunc {
 			path = path + "?" + q
 		}
 
+		id := strings.TrimSpace(c.GetHeader(requestIDHeader))
+		if id == "" {
+			id = uuid.New().String()
+		}
+		if len(id) > 128 {
+			id = id[:128]
+		}
+		// Set the header before the handler writes the response, otherwise it is dropped.
+		c.Set(ctxRequestIDKey, id)
+		c.Writer.Header().Set(requestIDHeader, id)
+
 		c.Next()
 
-		log.Printf("[GIN] %3d | %13v | %-15s | %-7s %s", c.Writer.Status(), time.Since(start), c.ClientIP(), c.Request.Method, path)
+		slog.Info("http request",
+			"request_id", id,
+			"method", c.Request.Method,
+			"path", path,
+			"status", c.Writer.Status(),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"client_ip", c.ClientIP(),
+		)
 	}
 }
 
 // internalError logs the real cause and answers with a generic message, so SQLite
 // errors, column names and local filesystem paths never reach the client.
 func internalError(c *gin.Context, action string, err error) {
-	log.Printf("[API] %s %s: %s failed: %v", c.Request.Method, c.Request.URL.Path, action, err)
+	rid, _ := c.Get(ctxRequestIDKey)
+	slog.Error("request failed",
+		"request_id", rid,
+		"method", c.Request.Method,
+		"path", c.Request.URL.Path,
+		"action", action,
+		"error", err,
+	)
 	c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": action + "失败，请稍后重试"})
 }
 
@@ -213,9 +247,9 @@ func SetupRouter(db *storage.DB, agg *crawler.Aggregator, mgr *downloader.Manage
 	// TRUSTED_PROXIES every request looks like 127.0.0.1, so the login/captcha/search
 	// limiters degenerate into one shared bucket for the whole site.
 	if trustedProxies == "" {
-		log.Printf("[Main] TRUSTED_PROXIES is not set: X-Forwarded-For is ignored and every client appears as the direct peer address. Set TRUSTED_PROXIES=127.0.0.1 (or your proxy CIDR) when running behind a reverse proxy, otherwise all users share one rate-limit bucket.")
+		slog.Warn("TRUSTED_PROXIES is not set: X-Forwarded-For is ignored and every client appears as the direct peer address; set TRUSTED_PROXIES when behind a reverse proxy or all users share one rate-limit bucket")
 	} else {
-		log.Printf("[Main] Trusting X-Forwarded-For from TRUSTED_PROXIES=%s", trustedProxies)
+		slog.Info("trusting X-Forwarded-For from TRUSTED_PROXIES", "proxies", trustedProxies)
 	}
 
 	r.Use(CORSMiddleware())
@@ -224,7 +258,7 @@ func SetupRouter(db *storage.DB, agg *crawler.Aggregator, mgr *downloader.Manage
 
 	settings, _ := db.GetSettings()
 	if err := os.MkdirAll(settings.DownloadDir, 0750); err != nil {
-		log.Printf("[Main] Warning: cannot create download directory %s: %v", settings.DownloadDir, err)
+		slog.Warn("cannot create download directory", "dir", settings.DownloadDir, "error", err)
 	}
 
 	sourceHandler := NewSourceHandler(db, agg)
@@ -298,7 +332,8 @@ func SetupRouter(db *storage.DB, agg *crawler.Aggregator, mgr *downloader.Manage
 			sourcesGroup.POST("/", sourceHandler.AddSource)
 		}
 
-		// Search & Detail
+		// Search & Detail are intentionally public to allow anonymous browsing;
+		// abuse is bounded by the per-IP rate limiters.
 		apiGroup.GET("/search", searchLimiter.Middleware(), searchHandler.Search)
 		apiGroup.GET("/search/stream", searchLimiter.Middleware(), searchHandler.SearchStream)
 		apiGroup.GET("/detail", detailLimiter.Middleware(), searchHandler.Detail)

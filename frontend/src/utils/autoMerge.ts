@@ -1,3 +1,4 @@
+import { getErrorMessage } from './error';
 import { DownloadTask } from '../types';
 import { api } from '../services/api';
 
@@ -185,8 +186,8 @@ async function runAutoMergeBatches(
         try {
           await api.mergeEpisodes(batch.title, batch.taskIds, batch.outputName);
           onTriggered?.(batch.title);
-        } catch (err: any) {
-          const errMsg = err?.message || String(err);
+        } catch (err) {
+          const errMsg = getErrorMessage(err) || String(err);
           if (
             errMsg.includes('正在准备中') ||
             errMsg.includes('请勿重复触发') ||

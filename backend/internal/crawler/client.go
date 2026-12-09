@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -189,9 +190,30 @@ func IsConfiguredEnvProxy(addr string) bool {
 	return false
 }
 
+// ssrfPostureOnce ensures the SSRF posture notice is emitted only once per process.
+var ssrfPostureOnce sync.Once
+
+// LogSSRFPosture emits a one-time startup notice when SSRF protections are relaxed,
+// either because ALLOW_PRIVATE_NETWORKS disables the checks outright or because an
+// outbound proxy exempts its own address from the dial-level guard.
+func LogSSRFPosture() {
+	ssrfPostureOnce.Do(func() {
+		if os.Getenv("ALLOW_PRIVATE_NETWORKS") == "true" {
+			slog.Warn("SSRF protections disabled via ALLOW_PRIVATE_NETWORKS; outbound requests may target private/loopback addresses")
+		}
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+			if strings.TrimSpace(os.Getenv(k)) != "" {
+				slog.Warn("outbound proxy configured; proxy address is exempt from dial-level SSRF checks", "proxy_env", strings.ToUpper(k))
+				break
+			}
+		}
+	})
+}
+
 // NewHTTPClient creates an optimized HTTP client for CMS scraping with SSRF protection
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	allowPrivate := os.Getenv("ALLOW_PRIVATE_NETWORKS") == "true"
+	LogSSRFPosture()
 
 	baseDialer := &net.Dialer{
 		Timeout:   5 * time.Second,

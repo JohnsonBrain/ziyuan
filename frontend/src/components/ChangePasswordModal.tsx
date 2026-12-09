@@ -1,3 +1,4 @@
+import { getErrorMessage } from '../utils/error';
 import React, { useState, useEffect } from 'react';
 import { X, Lock, KeyRound, Loader2, AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { api } from '../services/api';
@@ -9,7 +10,7 @@ interface ChangePasswordModalProps {
 }
 
 export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({ isOpen, onClose }) => {
-  const { success, error } = useToast();
+  const { success } = useToast();
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -66,8 +67,8 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({ isOpen
       setOldPassword('');
       setNewPassword('');
       setConfirmPassword('');
-    } catch (err: any) {
-      setLocalError(err.message || '修改密码失败');
+    } catch (err) {
+      setLocalError(getErrorMessage(err) || '修改密码失败');
     } finally {
       setLoading(false);
     }

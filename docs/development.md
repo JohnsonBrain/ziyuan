@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS users (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
--- 系统预置默认系统管理员: admin / admin123
+-- 系统预置默认管理员: admin (初始密码首次启动随机生成并打印到控制台; 可通过 ADMIN_PASSWORD 环境变量指定)
 ```
 
 ---

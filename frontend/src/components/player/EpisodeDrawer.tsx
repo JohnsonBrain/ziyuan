@@ -192,7 +192,7 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
               return (
                 <button
                   key={originalIdx}
-                  ref={isActive ? (activeEpRef as any) : null}
+                  ref={isActive ? (activeEpRef as React.RefObject<HTMLButtonElement>) : null}
                   onClick={() => onSelectEpisode(originalIdx)}
                   className={`flex items-center justify-center px-2 py-2 rounded-xl text-xs font-medium border transition cursor-pointer min-w-0 max-w-[130px] relative group ${
                     isActive

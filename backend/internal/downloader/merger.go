@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,7 +139,7 @@ func (m *Merger) MergeSegments(tempDir string, outputPath string, totalSegments 
 		return "", fmt.Errorf("segment count mismatch: expected %d, found %d (incomplete download)", totalSegments, len(files))
 	}
 	if totalSegments > 0 && len(files) > totalSegments {
-		log.Printf("[Merger] %d segment files for %d expected segments in %s (merging extras)", len(files), totalSegments, tempDir)
+		slog.Info("segment count mismatch; merging extras", "files", len(files), "expected", totalSegments, "temp_dir", tempDir)
 	}
 
 	discontinuity := len(hasDiscontinuity) > 0 && hasDiscontinuity[0]
@@ -154,7 +154,7 @@ func (m *Merger) MergeSegments(tempDir string, outputPath string, totalSegments 
 			err := m.mergeMuxWithFFmpeg(tempDir, files, audioFiles, mp4Path, discontinuity)
 			if err == nil {
 				if fi, sErr := os.Stat(mp4Path); sErr == nil && fi.Size() > 0 {
-					log.Printf("[Merger] Merged video and separate audio with FFmpeg to %s (%d bytes)", mp4Path, fi.Size())
+					slog.Info("merged video and separate audio with ffmpeg", "output", mp4Path, "bytes", fi.Size())
 					_ = os.RemoveAll(tempDir)
 					return mp4Path, nil
 				}
@@ -162,7 +162,7 @@ func (m *Merger) MergeSegments(tempDir string, outputPath string, totalSegments 
 				err = fmt.Errorf("ffmpeg dual-stream mux output missing or empty (0 bytes)")
 			}
 			_ = os.Remove(mp4Path)
-			log.Printf("[Merger] FFmpeg dual-stream mux failed (%v), falling back to video-only merge", err)
+			slog.Warn("ffmpeg dual-stream mux failed; falling back to video-only merge", "error", err)
 		}
 	}
 
@@ -172,7 +172,7 @@ func (m *Merger) MergeSegments(tempDir string, outputPath string, totalSegments 
 		err := m.mergeWithFFmpeg(tempDir, files, mp4Path, discontinuity)
 		if err == nil {
 			if fi, sErr := os.Stat(mp4Path); sErr == nil && fi.Size() > 0 {
-				log.Printf("[Merger] Merged successfully with FFmpeg to %s (%d bytes)", mp4Path, fi.Size())
+				slog.Info("merged successfully with ffmpeg", "output", mp4Path, "bytes", fi.Size())
 				_ = os.RemoveAll(tempDir)
 				return mp4Path, nil
 			}
@@ -180,7 +180,7 @@ func (m *Merger) MergeSegments(tempDir string, outputPath string, totalSegments 
 			err = fmt.Errorf("ffmpeg merge output missing or empty (0 bytes)")
 		}
 		_ = os.Remove(mp4Path) // Clean up any partial output from failed FFmpeg attempt
-		log.Printf("[Merger] FFmpeg merge failed (%v), falling back to direct binary concat", err)
+		slog.Warn("ffmpeg merge failed; falling back to direct binary concat", "error", err)
 	}
 
 	// Fallback: Direct binary concat to .ts
@@ -196,7 +196,7 @@ func (m *Merger) MergeSegments(tempDir string, outputPath string, totalSegments 
 		return "", fmt.Errorf("direct binary concat output missing or empty (0 bytes)")
 	}
 
-	log.Printf("[Merger] Merged successfully with binary concat to %s (%d bytes)", tsPath, fi.Size())
+	slog.Info("merged successfully with binary concat", "output", tsPath, "bytes", fi.Size())
 	_ = os.RemoveAll(tempDir)
 	return tsPath, nil
 }
@@ -312,7 +312,7 @@ func (m *Merger) mergeWithFFmpeg(tempDir string, files []string, mp4Path string,
 
 	output3, err3 := cmd3.CombinedOutput()
 	if err3 == nil {
-		log.Printf("[Merger] Merged successfully with audio transcode fallback to %s", absMp4Path)
+		slog.Info("merged successfully with audio transcode fallback", "output", absMp4Path)
 		return nil
 	}
 

@@ -89,15 +89,28 @@ func TestServeFileFallsBackToRecordedPathAfterDownloadRootChange(t *testing.T) {
 
 	settings, _ = db.GetSettings()
 	makeToken := func(u *model.User) string {
-		token, tokenErr := auth.GenerateToken(u, settings.JWTSecret, time.Hour)
+		token, tokenErr := auth.GenerateMediaToken(u.ID, u.TokenVersion, settings.JWTSecret, time.Hour)
 		if tokenErr != nil {
-			t.Fatalf("GenerateToken failed: %v", tokenErr)
+			t.Fatalf("GenerateMediaToken failed: %v", tokenErr)
 		}
 		return token
 	}
 
+	// A long-lived session JWT in the query string must NOT authenticate media requests;
+	// only the short-lived ?mt= media token is accepted.
+	sessionJWT, err := auth.GenerateToken(owner, settings.JWTSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateToken failed: %v", err)
+	}
+	reqQuery := httptest.NewRequest(http.MethodGet, relURL+"?token="+sessionJWT, nil)
+	wQuery := httptest.NewRecorder()
+	r.ServeHTTP(wQuery, reqQuery)
+	if wQuery.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for a session JWT in the query string, got %d", wQuery.Code)
+	}
+
 	// Owner can still stream the file after the root change.
-	req := httptest.NewRequest(http.MethodGet, relURL+"?token="+makeToken(owner), nil)
+	req := httptest.NewRequest(http.MethodGet, relURL+"?mt="+makeToken(owner), nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -108,7 +121,7 @@ func TestServeFileFallsBackToRecordedPathAfterDownloadRootChange(t *testing.T) {
 	}
 
 	// Another user must not be able to read the same relative path.
-	reqOther := httptest.NewRequest(http.MethodGet, relURL+"?token="+makeToken(other), nil)
+	reqOther := httptest.NewRequest(http.MethodGet, relURL+"?mt="+makeToken(other), nil)
 	wOther := httptest.NewRecorder()
 	r.ServeHTTP(wOther, reqOther)
 	if wOther.Code != http.StatusForbidden {

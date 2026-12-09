@@ -70,13 +70,13 @@
 > start.bat --build
 > ```
 >
-> **运行环境要求**：Go 1.22+、Node.js 18+（仅首次构建前端时需要）。若未安装 Node.js，可先手动执行 `cd frontend && npm ci && npm run build`。
+> **运行环境要求**：Go 1.27+、Node.js 18+（仅首次构建前端时需要）。若未安装 Node.js，可先手动执行 `cd frontend && npm ci && npm run build`。
 
 > **Web 访问入口**：`http://localhost:8080`
 > 
 > **初始默认系统管理员账号**：
 > - 用户名：`admin`
-> - 初始密码：`admin123`
+> - 初始密码：首次启动时**随机生成并打印在控制台日志**中；如需自定义，请在首次启动前设置 `ADMIN_PASSWORD` 环境变量
 > *(登录后可点击右上角管理菜单修改密码，并进入【管理页】进行用户与策略维护)*
 
 ### 2. 生产 Docker 一键部署（Linux / 云服务器）

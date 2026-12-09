@@ -433,7 +433,6 @@ export const SeriesAccordionCard: React.FC<SeriesAccordionCardProps> = React.mem
             const isCompleted = task.status === 'completed';
             const isDownloading = task.status === 'downloading';
             const eta = calculateETA(task);
-            const streamUrl = getVideoStreamUrl(task);
             const fileName = task.filePath.split(/[\\/]/).pop() || '';
 
             return (
