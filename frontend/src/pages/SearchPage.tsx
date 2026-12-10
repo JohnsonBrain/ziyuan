@@ -51,6 +51,7 @@ interface SearchPageProps {
 
 import { HOT_KEYWORDS, matchHistorySuggestions, matchHotKeywordSuggestions } from '../utils/searchSuggestions';
 import { addHistoryTerm, removeHistoryTerm } from '../utils/searchHistory';
+import { parseSearchDeepLink, buildSearchUrl } from '../utils/searchDeepLink';
 const CATEGORIES = ['全部', '电影', '电视剧', '短剧', '动漫', '综艺'];
 const YEARS = ['全部年份', '2026', '2025', '2024', '2023', '2022', '2021', '2020及更早'];
 
@@ -474,15 +475,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
 
     const handlePopState = () => {
       try {
-        const params = new URLSearchParams(window.location.search);
-        const q = params.get('wd') || '';
-        const cat = params.get('cat') || '全部';
-        const yr = params.get('year') || '全部年份';
+        const { keyword: q, category, year } = parseSearchDeepLink(window.location.search);
         setKeyword(q);
-        setSelectedCategory(cat);
-        setSelectedYear(yr);
-        if (q.trim()) {
-          handleSearch(q.trim());
+        setSelectedCategory(category);
+        setSelectedYear(year);
+        if (q) {
+          handleSearch(q);
         }
       } catch (_) {}
     };
@@ -494,27 +492,11 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   // Keep browser URL synchronized with current search and filters
   useEffect(() => {
     try {
-      const params = new URLSearchParams(window.location.search);
-      if (keyword.trim()) {
-        params.set('wd', keyword.trim());
-      } else {
-        params.delete('wd');
-      }
-
-      if (selectedCategory && selectedCategory !== '全部') {
-        params.set('cat', selectedCategory);
-      } else {
-        params.delete('cat');
-      }
-
-      if (selectedYear && selectedYear !== '全部年份') {
-        params.set('year', selectedYear);
-      } else {
-        params.delete('year');
-      }
-
-      const queryString = params.toString();
-      const newUrl = window.location.pathname + (queryString ? `?${queryString}` : '');
+      const newUrl = buildSearchUrl(window.location.pathname, window.location.search, {
+        keyword,
+        category: selectedCategory,
+        year: selectedYear,
+      });
       window.history.replaceState(null, '', newUrl);
     } catch (_) {}
   }, [keyword, selectedCategory, selectedYear]);
