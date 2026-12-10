@@ -50,6 +50,7 @@ interface SearchPageProps {
 }
 
 import { HOT_KEYWORDS, matchHistorySuggestions, matchHotKeywordSuggestions } from '../utils/searchSuggestions';
+import { addHistoryTerm, removeHistoryTerm } from '../utils/searchHistory';
 const CATEGORIES = ['全部', '电影', '电视剧', '短剧', '动漫', '综艺'];
 const YEARS = ['全部年份', '2026', '2025', '2024', '2023', '2022', '2021', '2020及更早'];
 
@@ -385,7 +386,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   const saveHistory = (term: string) => {
     const clean = term.trim();
     if (!clean) return;
-    const next = [clean, ...history.filter((h) => h !== clean)].slice(0, 20);
+    const next = addHistoryTerm(history, clean);
     setHistory(next);
     try {
       localStorage.setItem('zy_search_history', JSON.stringify(next));
@@ -400,7 +401,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   };
 
   const removeHistoryItem = (term: string) => {
-    const next = history.filter((h) => h !== term);
+    const next = removeHistoryTerm(history, term);
     setHistory(next);
     try {
       localStorage.setItem('zy_search_history', JSON.stringify(next));
