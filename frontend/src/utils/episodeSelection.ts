@@ -25,3 +25,24 @@ export function parseEpisodeRangeExpression(expr: string, total: number): number
   }
   return Array.from(indices).sort((a, b) => a - b);
 }
+
+export interface EpisodeChunk {
+  label: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * Split a series of `total` episodes into fixed-size chunks for quick batch
+ * selection. Returns [] when the series fits in a single chunk (<= size).
+ */
+export function buildEpisodeChunks(total: number, size = 10): EpisodeChunk[] {
+  if (size <= 0 || total <= size) return [];
+  const chunks: EpisodeChunk[] = [];
+  for (let i = 0; i < total; i += size) {
+    const start = i + 1;
+    const end = Math.min(i + size, total);
+    chunks.push({ label: `${start}-${end}集`, start, end });
+  }
+  return chunks;
+}

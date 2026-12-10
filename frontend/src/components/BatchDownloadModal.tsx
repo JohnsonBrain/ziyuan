@@ -4,7 +4,7 @@ import { X, Download, CheckSquare, Square, Layers, CheckCircle2, Radio, Loader2,
 import { VideoDetail, Episode, AggregatedSource, DownloadTask, TaskStatus } from '../types';
 import { deduplicateSources } from '../utils/source';
 import { parseEpisodeNum } from '../utils/episode';
-import { parseEpisodeRangeExpression } from '../utils/episodeSelection';
+import { parseEpisodeRangeExpression, buildEpisodeChunks } from '../utils/episodeSelection';
 import { useToast } from './Toast';
 
 interface BatchDownloadModalProps {
@@ -135,21 +135,10 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
   }, [onClose]);
 
   // Generate 10-episode chunks for quick batch selection
-  const episodeChunks = useMemo(() => {
-    if (!activePlaylist?.episodes || activePlaylist.episodes.length <= 10) return [];
-    const chunks: { label: string; start: number; end: number }[] = [];
-    const len = activePlaylist.episodes.length;
-    for (let i = 0; i < len; i += 10) {
-      const start = i + 1;
-      const end = Math.min(i + 10, len);
-      chunks.push({
-        label: `${start}-${end}集`,
-        start,
-        end,
-      });
-    }
-    return chunks;
-  }, [activePlaylist]);
+  const episodeChunks = useMemo(
+    () => buildEpisodeChunks(activePlaylist?.episodes?.length || 0),
+    [activePlaylist]
+  );
 
   const selectRange = (start: number, end: number, replace = false) => {
     if (!activePlaylist?.episodes) return;

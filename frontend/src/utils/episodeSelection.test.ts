@@ -34,3 +34,29 @@ describe('parseEpisodeRangeExpression', () => {
     expect(parseEpisodeRangeExpression('1-3', 0)).toEqual([]);
   });
 });
+
+import { buildEpisodeChunks } from './episodeSelection';
+
+describe('buildEpisodeChunks', () => {
+  it('returns [] when the series fits in a single chunk', () => {
+    expect(buildEpisodeChunks(0)).toEqual([]);
+    expect(buildEpisodeChunks(10)).toEqual([]);
+  });
+
+  it('splits into 10-episode chunks with correct labels', () => {
+    const chunks = buildEpisodeChunks(25);
+    expect(chunks).toEqual([
+      { label: '1-10集', start: 1, end: 10 },
+      { label: '11-20集', start: 11, end: 20 },
+      { label: '21-25集', start: 21, end: 25 },
+    ]);
+  });
+
+  it('respects a custom chunk size', () => {
+    expect(buildEpisodeChunks(5, 2)).toEqual([
+      { label: '1-2集', start: 1, end: 2 },
+      { label: '3-4集', start: 3, end: 4 },
+      { label: '5-5集', start: 5, end: 5 },
+    ]);
+  });
+});
