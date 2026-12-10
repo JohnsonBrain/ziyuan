@@ -660,23 +660,23 @@ segment1.mp4
 
 func TestM3U8_CompactIV_RFC8216(t *testing.T) {
 	testCases := []struct {
-		name       string
-		ivAttr     string
+		name             string
+		ivAttr           string
 		expectedLastByte byte
 	}{
 		{
-			name:       "Single hex digit odd length (0x1)",
-			ivAttr:     "0x1",
+			name:             "Single hex digit odd length (0x1)",
+			ivAttr:           "0x1",
 			expectedLastByte: 0x01,
 		},
 		{
-			name:       "Two hex digits (0x01)",
-			ivAttr:     "0x01",
+			name:             "Two hex digits (0x01)",
+			ivAttr:           "0x01",
 			expectedLastByte: 0x01,
 		},
 		{
-			name:       "Odd length multi-digit (0x12345)",
-			ivAttr:     "0x12345",
+			name:             "Odd length multi-digit (0x12345)",
+			ivAttr:           "0x12345",
 			expectedLastByte: 0x45,
 		},
 	}

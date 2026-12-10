@@ -55,16 +55,16 @@ type Playlist struct {
 
 // AggregatedVideo represents unified deduplicated video record
 type AggregatedVideo struct {
-	Title     string              `json:"title"`
-	TypeName  string              `json:"typeName"`
-	Year      string              `json:"year"`
-	Area      string              `json:"area"`
-	Poster    string              `json:"poster"`
-	Remarks   string              `json:"remarks"`
-	Actor     string              `json:"actor"`
-	Director  string              `json:"director"`
-	Content   string              `json:"content"`
-	Sources   []AggregatedSource  `json:"sources"`
+	Title    string             `json:"title"`
+	TypeName string             `json:"typeName"`
+	Year     string             `json:"year"`
+	Area     string             `json:"area"`
+	Poster   string             `json:"poster"`
+	Remarks  string             `json:"remarks"`
+	Actor    string             `json:"actor"`
+	Director string             `json:"director"`
+	Content  string             `json:"content"`
+	Sources  []AggregatedSource `json:"sources"`
 }
 
 // AggregatedSource represents one source providing this video

@@ -339,4 +339,3 @@ func TestSingleFlight_PanicRecovery(t *testing.T) {
 		t.Errorf("expected val 'recovered', got %v", val)
 	}
 }
-

@@ -26,16 +26,16 @@ func TestIsValidUsername(t *testing.T) {
 		{"张三", true},
 		{"追剧达人-2026", true},
 		{"admin_root", true},
-		{"a", false},                                                                     // too short (< 2)
-		{"", false},                                                                      // empty
+		{"a", false}, // too short (< 2)
+		{"", false},  // empty
 		{"this_is_a_username_that_is_way_too_long_exceeding_thirty_characters_limit", false}, // > 30 chars
-		{"user/name", false},                                                             // path traversal character
-		{"user\\name", false},                                                            // backslash
-		{"../admin", false},                                                              // directory traversal
-		{"user@domain", false},                                                           // disallowed symbol @
-		{"user name", false},                                                             // whitespace
-		{"user\nname", false},                                                            // newline
-		{"test*user", false},                                                             // asterisk
+		{"user/name", false},   // path traversal character
+		{"user\\name", false},  // backslash
+		{"../admin", false},    // directory traversal
+		{"user@domain", false}, // disallowed symbol @
+		{"user name", false},   // whitespace
+		{"user\nname", false},  // newline
+		{"test*user", false},   // asterisk
 	}
 
 	for _, tc := range testCases {
