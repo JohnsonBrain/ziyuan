@@ -4,6 +4,7 @@ import { X, Download, CheckSquare, Square, Layers, CheckCircle2, Radio, Loader2,
 import { VideoDetail, Episode, AggregatedSource, DownloadTask, TaskStatus } from '../types';
 import { deduplicateSources } from '../utils/source';
 import { parseEpisodeNum } from '../utils/episode';
+import { parseEpisodeRangeExpression } from '../utils/episodeSelection';
 import { useToast } from './Toast';
 
 interface BatchDownloadModalProps {
@@ -168,32 +169,13 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
   const applyRangeExpression = (expr: string) => {
     if (!activePlaylist?.episodes) return;
     const episodes = activePlaylist.episodes;
+    const idxs = parseEpisodeRangeExpression(expr, episodes.length);
+    if (idxs.length === 0) return;
     const next = new Set<string>();
-    const parts = expr.split(/[,，\s]+/);
-    for (const part of parts) {
-      const trimmed = part.trim();
-      if (!trimmed) continue;
-      if (trimmed.includes('-') || trimmed.includes('~')) {
-        const [startStr, endStr] = trimmed.split(/[-~]/);
-        const s = parseInt(startStr, 10);
-        const e = parseInt(endStr, 10);
-        if (!isNaN(s) && !isNaN(e)) {
-          const from = Math.max(1, Math.min(s, e));
-          const to = Math.min(episodes.length, Math.max(s, e));
-          for (let i = from - 1; i < to; i++) {
-            if (episodes[i]) next.add(episodes[i].url);
-          }
-        }
-      } else {
-        const idx = parseInt(trimmed, 10);
-        if (!isNaN(idx) && idx >= 1 && idx <= episodes.length) {
-          if (episodes[idx - 1]) next.add(episodes[idx - 1].url);
-        }
-      }
+    for (const i of idxs) {
+      if (episodes[i - 1]) next.add(episodes[i - 1].url);
     }
-    if (next.size > 0) {
-      setSelectedUrls(next);
-    }
+    setSelectedUrls(next);
   };
 
   const toggleSelect = (url: string, index: number, isShift?: boolean) => {
