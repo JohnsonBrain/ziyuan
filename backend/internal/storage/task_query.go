@@ -1,0 +1,228 @@
+package storage
+
+import (
+	"strings"
+
+	"ziyuan-backend/internal/model"
+)
+
+// preventing heavy full-table scans during frequent task scheduling.
+func (s *DB) GetPendingTasks(limit int) ([]*model.DownloadTask, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.Query(`
+		SELECT `+taskQueryCols+` 
+		FROM download_tasks 
+		WHERE status = 'pending' 
+		ORDER BY priority DESC, created_at ASC 
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	settings := s.getSettingsNoLock()
+	var list []*model.DownloadTask
+	for rows.Next() {
+		t, err := scanTaskRow(rows, settings.DownloadDir)
+		if err == nil {
+			list = append(list, t)
+		}
+	}
+	return list, nil
+}
+
+func (s *DB) GetAllTasks() ([]*model.DownloadTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.Query(`
+		SELECT ` + taskQueryCols + ` 
+		FROM download_tasks ORDER BY priority DESC, created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	settings := s.getSettingsNoLock()
+	var list []*model.DownloadTask
+	for rows.Next() {
+		t, err := scanTaskRow(rows, settings.DownloadDir)
+		if err == nil {
+			list = append(list, t)
+		}
+	}
+	return list, nil
+}
+
+func (s *DB) GetTasksByUser(userID string) ([]*model.DownloadTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.Query(`
+		SELECT `+taskQueryCols+` 
+		FROM download_tasks WHERE user_id = ? ORDER BY priority DESC, created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	settings := s.getSettingsNoLock()
+	var list []*model.DownloadTask
+	for rows.Next() {
+		t, err := scanTaskRow(rows, settings.DownloadDir)
+		if err == nil {
+			list = append(list, t)
+		}
+	}
+	return list, nil
+}
+
+// GetTasksFiltered retrieves tasks with optional filtering by status, keyword, and user, supporting pagination
+// Pagination bounds for the task list. The page size cap keeps a single request
+// from serialising an arbitrarily large slice of the download_tasks table.
+const (
+	maxTaskPageSize = 500
+	maxTaskPage     = 100000
+)
+
+func (s *DB) GetTasksFiltered(userID, status, keyword string, page, limit int) ([]*model.DownloadTask, int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var whereClauses []string
+	var args []any
+
+	if userID != "" {
+		whereClauses = append(whereClauses, "user_id = ?")
+		args = append(args, userID)
+	}
+
+	if status == "active" {
+		whereClauses = append(whereClauses, "status IN ('downloading', 'merging', 'pending')")
+	} else if status != "" {
+		whereClauses = append(whereClauses, "status = ?")
+		args = append(args, status)
+	}
+
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		kwPattern := "%" + escapeSQLLike(kw) + "%"
+		whereClauses = append(whereClauses, "(title LIKE ? ESCAPE '\\' OR episode LIKE ? ESCAPE '\\' OR source_name LIKE ? ESCAPE '\\')")
+		args = append(args, kwPattern, kwPattern, kwPattern)
+	}
+
+	whereSQL := ""
+	if len(whereClauses) > 0 {
+		whereSQL = "WHERE " + strings.Join(whereClauses, " AND ")
+	}
+
+	var total int
+	countSQL := "SELECT COUNT(*) FROM download_tasks " + whereSQL
+	if err := s.db.QueryRow(countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	// Clamp client-supplied pagination before it reaches SQL: an unbounded limit
+	// loads the whole table into memory and (page-1)*limit overflows int on absurd
+	// inputs, which SQLite then interprets as "no limit at all".
+	if page < 1 {
+		page = 1
+	}
+	if page > maxTaskPage {
+		page = maxTaskPage
+	}
+	querySQL := "SELECT " + taskQueryCols + " FROM download_tasks " + whereSQL + " ORDER BY priority DESC, created_at DESC"
+	if limit > 0 {
+		if limit > maxTaskPageSize {
+			limit = maxTaskPageSize
+		}
+		offset := (page - 1) * limit
+		querySQL += " LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+	}
+
+	rows, err := s.db.Query(querySQL, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	settings := s.getSettingsNoLock()
+	var list []*model.DownloadTask
+	for rows.Next() {
+		t, err := scanTaskRow(rows, settings.DownloadDir)
+		if err == nil {
+			list = append(list, t)
+		}
+	}
+	return list, total, nil
+}
+
+type TaskCountsSummary struct {
+	All         int `json:"all"`
+	Downloading int `json:"downloading"`
+	Completed   int `json:"completed"`
+	Failed      int `json:"failed"`
+	Other       int `json:"other"`
+}
+
+// GetTaskCounts returns status summary counts for all tabs in a single lightweight query
+func (s *DB) GetTaskCounts(userID string) (TaskCountsSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var summary TaskCountsSummary
+	query := "SELECT status, COUNT(*) FROM download_tasks"
+	var args []any
+	if userID != "" {
+		query += " WHERE user_id = ?"
+		args = append(args, userID)
+	}
+	query += " GROUP BY status"
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return summary, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return summary, err
+		}
+		summary.All += count
+		switch model.TaskStatus(status) {
+		case model.StatusDownloading, model.StatusMerging:
+			summary.Downloading += count
+		case model.StatusCompleted:
+			summary.Completed += count
+		case model.StatusFailed:
+			summary.Failed += count
+		case model.StatusPaused, model.StatusPending:
+			summary.Other += count
+		}
+	}
+	return summary, nil
+}
+
+// CountUnfinishedTasks counts tasks that are not completed. Switching DownloadDir is only
+// safe when this is zero: pending/paused/failed tasks keep their original absolute
+// FilePath/TempDir and would resume into the old root, leaving temp dirs the new root's
+// cleaner can never see.
+func (s *DB) CountUnfinishedTasks() (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var count int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM download_tasks WHERE status <> ?", string(model.StatusCompleted)).Scan(&count)
+	return count, err
+}
