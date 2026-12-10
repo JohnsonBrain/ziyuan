@@ -177,7 +177,9 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 		m.mu.Unlock()
 		cancel()
 		_ = os.RemoveAll(tempConcatDir)
-		_ = m.db.DeleteTask(mergedTaskID)
+		if err := m.db.DeleteTask(mergedTaskID); err != nil {
+			slog.Warn("failed to delete unstarted merge task", "task_id", mergedTaskID, "error", err)
+		}
 		return nil, fmt.Errorf("server is shutting down, merge task was not started")
 	}
 	m.activeTasks[mergedTaskID] = at

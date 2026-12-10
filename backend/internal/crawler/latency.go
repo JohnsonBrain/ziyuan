@@ -20,7 +20,9 @@ import (
 func (a *Aggregator) TestSourceLatency(ctx context.Context, src model.Source) int64 {
 	recordFailure := func() {
 		a.recordSourceFailure(src.ID)
-		_ = a.db.UpdateSourceLatency(src.ID, -1, src.TotalResources)
+		if err := a.db.UpdateSourceLatency(src.ID, -1, src.TotalResources); err != nil {
+			slog.Warn("failed to record source latency failure", "source_id", src.ID, "error", err)
+		}
 	}
 
 	reqURL, err := url.Parse(src.API)
@@ -76,7 +78,9 @@ func (a *Aggregator) TestSourceLatency(ctx context.Context, src model.Source) in
 	}
 
 	a.recordSourceSuccess(src.ID)
-	_ = a.db.UpdateSourceLatency(src.ID, latency, totalResources)
+	if err := a.db.UpdateSourceLatency(src.ID, latency, totalResources); err != nil {
+		slog.Warn("failed to record source latency", "source_id", src.ID, "error", err)
+	}
 	return latency
 }
 

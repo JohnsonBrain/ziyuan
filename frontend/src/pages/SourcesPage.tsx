@@ -31,6 +31,7 @@ import { Source } from '../types';
 import { api } from '../services/api';
 import { useToast } from '../components/Toast';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { filterAndSortSources } from '../utils/sourceFilters';
 
 type StatusFilter = 'all' | 'enabled' | 'disabled';
 type SpeedFilter = 'all' | 'fast' | 'medium' | 'slow';
@@ -427,45 +428,17 @@ export const SourcesPage: React.FC = () => {
   };
 
   // Combined filters: Text search + Status filter (all/enabled/disabled) + Speed filter + Multi-dimensional sort
-  const filteredSources = useMemo(() => {
-    const list = sources.filter((s) => {
-      const matchesText =
-        s.name.toLowerCase().includes(filterText.toLowerCase()) ||
-        s.api.toLowerCase().includes(filterText.toLowerCase());
-
-      const matchesStatus =
-        statusFilter === 'all'
-          ? true
-          : statusFilter === 'enabled'
-          ? s.enabled
-          : !s.enabled;
-
-      const matchesSpeed = speedFilter === 'all' || s.speed === speedFilter;
-
-      return matchesText && matchesStatus && matchesSpeed;
-    });
-
-    if (sortField === 'default') return list;
-
-    return [...list].sort((a, b) => {
-      let comparison = 0;
-      switch (sortField) {
-        case 'latency': {
-          const latA = a.latencyMs > 0 ? a.latencyMs : 999999;
-          const latB = b.latencyMs > 0 ? b.latencyMs : 999999;
-          comparison = latA - latB;
-          break;
-        }
-        case 'resources':
-          comparison = (a.totalResources || 0) - (b.totalResources || 0);
-          break;
-        case 'name':
-          comparison = a.name.localeCompare(b.name, 'zh-CN');
-          break;
-      }
-      return sortOrder === 'asc' ? comparison : -comparison;
-    });
-  }, [sources, filterText, statusFilter, speedFilter, sortField, sortOrder]);
+  const filteredSources = useMemo(
+    () =>
+      filterAndSortSources(sources, {
+        text: filterText,
+        status: statusFilter,
+        speed: speedFilter,
+        sortField,
+        sortOrder,
+      }),
+    [sources, filterText, statusFilter, speedFilter, sortField, sortOrder]
+  );
 
   // Pagination calculation
   const totalItems = filteredSources.length;

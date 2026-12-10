@@ -29,7 +29,6 @@ func loadDotEnv(paths ...string) {
 		if err != nil {
 			continue
 		}
-		defer f.Close()
 
 		scanner := bufio.NewScanner(f)
 		for scanner.Scan() {
@@ -54,6 +53,7 @@ func loadDotEnv(paths ...string) {
 				}
 			}
 		}
+		_ = f.Close()
 		slog.Info("loaded environment configuration", "file", p)
 		break
 	}
@@ -119,11 +119,13 @@ func main() {
 	aggregator := crawler.NewAggregator(db)
 	manager := downloader.NewManager(db)
 
+	bgStop := make(chan struct{})
+
 	// Daily automated maintenance: SQLite snapshot backup rotation and orphaned temp chunks GC
-	go startDailyMaintenance(db, manager)
+	go startDailyMaintenance(db, manager, bgStop)
 
 	// Periodically test CMS source latency in background and update database rankings
-	go startPeriodicSourceHealthCheck(aggregator)
+	go startPeriodicSourceHealthCheck(aggregator, bgStop)
 
 	router := api.SetupRouter(db, aggregator, manager)
 
@@ -179,20 +181,32 @@ func main() {
 
 	// 2. Pause active download tasks cleanly and persist state
 	manager.Shutdown()
+	close(bgStop)
 	slog.Info("all active download tasks paused and saved")
 
 	slog.Info("server exited cleanly")
 }
 
-func startDailyMaintenance(db *storage.DB, mgr *downloader.Manager) {
-	ticker := time.NewTicker(24 * time.Hour)
+func startDailyMaintenance(db *storage.DB, mgr *downloader.Manager, stop <-chan struct{}) {
 	// Initial maintenance check 1 minute after startup
-	time.AfterFunc(1*time.Minute, func() {
+	initial := time.NewTimer(1 * time.Minute)
+	select {
+	case <-stop:
+		initial.Stop()
+		return
+	case <-initial.C:
 		performDailyMaintenance(db, mgr)
-	})
+	}
 
-	for range ticker.C {
-		performDailyMaintenance(db, mgr)
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			performDailyMaintenance(db, mgr)
+		}
 	}
 }
 
@@ -271,23 +285,34 @@ func performAutoBackup(db *storage.DB) {
 	}
 }
 
-func startPeriodicSourceHealthCheck(agg *crawler.Aggregator) {
+func startPeriodicSourceHealthCheck(agg *crawler.Aggregator, stop <-chan struct{}) {
 	// Initial health check 30 seconds after server startup
-	time.AfterFunc(30*time.Second, func() {
+	initial := time.NewTimer(30 * time.Second)
+	select {
+	case <-stop:
+		initial.Stop()
+		return
+	case <-initial.C:
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
 		slog.Info("running initial background ping for CMS sources")
 		results := agg.TestAllSources(ctx)
+		cancel()
 		slog.Info("initial ping completed", "sources", len(results))
-	})
+	}
 
 	// Recurring ping every 12 hours
 	ticker := time.NewTicker(12 * time.Hour)
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		slog.Info("running scheduled 12-hour background ping")
-		results := agg.TestAllSources(ctx)
-		cancel()
-		slog.Info("scheduled ping completed", "sources", len(results))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			slog.Info("running scheduled 12-hour background ping")
+			results := agg.TestAllSources(ctx)
+			cancel()
+			slog.Info("scheduled ping completed", "sources", len(results))
+		}
 	}
 }

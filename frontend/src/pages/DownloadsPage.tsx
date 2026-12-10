@@ -48,6 +48,8 @@ import { SeriesAccordionCard, GroupedSeries } from '../components/SeriesAccordio
 import { processAutoMergeBatches } from '../utils/autoMerge';
 import { compareEpisodeNames } from '../utils/episode';
 import { computeTaskCounts, filterTasks, sameTaskCounts, sortTasks } from '../utils/taskFilters';
+import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
+import { toggleId, toggleMany, removeMany } from '../utils/selection';
 import { formatBytes, formatSpeed } from '../utils/format';
 import { useDownloadTabTitle } from '../hooks/useDownloadTabTitle';
 import { groupSeries } from '../utils/groupSeries';
@@ -319,7 +321,7 @@ export const DownloadsPage: React.FC = () => {
         if (seq !== fetchSeqRef.current) return;
 
         const total = pagedData.total ?? 0;
-        const maxPage = Math.max(1, Math.ceil(total / size));
+        const maxPage = pageCount(total, size);
         if (page > maxPage) {
           setCurrentPage(maxPage);
           if (total > 0) {
@@ -653,13 +655,7 @@ export const DownloadsPage: React.FC = () => {
 
   // Toggle selection
   const toggleSelectTask = (id: string) => {
-    const next = new Set(selectedTaskIds);
-    if (next.has(id)) {
-      next.delete(id);
-    } else {
-      next.add(id);
-    }
-    setSelectedTaskIds(next);
+    setSelectedTaskIds((prev) => toggleId(prev, id));
   };
 
   // Batch actions via atomic backend endpoint
@@ -834,11 +830,7 @@ export const DownloadsPage: React.FC = () => {
           ? `已彻底删除 ${res.affected} 个任务并释放本地磁盘空间`
           : `已清理 ${res.affected} 个任务记录（本地视频文件完好保留）`
       );
-      setSelectedTaskIds((prev) => {
-        const next = new Set(prev);
-        ids.forEach((id) => next.delete(id));
-        return next;
-      });
+      setSelectedTaskIds((prev) => removeMany(prev, ids));
       setDeletingTasks(null);
       fetchTasks();
     } catch (err) {
@@ -1241,12 +1233,7 @@ export const DownloadsPage: React.FC = () => {
   );
 
   const toggleExpandSeries = (title: string) => {
-    setExpandedSeries((prev) => {
-      const next = new Set(prev);
-      if (next.has(title)) next.delete(title);
-      else next.add(title);
-      return next;
-    });
+    setExpandedSeries((prev) => toggleId(prev, title));
   };
 
   const handleExpandAll = () => {
@@ -1258,16 +1245,7 @@ export const DownloadsPage: React.FC = () => {
   };
 
   const toggleSelectSeries = (seriesTasks: DownloadTask[]) => {
-    setSelectedTaskIds((prev) => {
-      const next = new Set(prev);
-      const allSelected = seriesTasks.length > 0 && seriesTasks.every((t) => next.has(t.id));
-      if (allSelected) {
-        seriesTasks.forEach((t) => next.delete(t.id));
-      } else {
-        seriesTasks.forEach((t) => next.add(t.id));
-      }
-      return next;
-    });
+    setSelectedTaskIds((prev) => toggleMany(prev, seriesTasks.map((t) => t.id)));
   };
 
   const handlePauseSeries = async (seriesTasks: DownloadTask[]) => {
@@ -1330,8 +1308,8 @@ export const DownloadsPage: React.FC = () => {
     : isGrouped
     ? groupedSeries.length
     : filteredTasks.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-  const currentSafePage = Math.min(currentPage, totalPages);
+  const totalPages = pageCount(totalItems, pageSize);
+  const currentSafePage = clampPage(currentPage, totalPages);
 
   useEffect(() => {
     if (currentPage > totalPages) {
@@ -1343,16 +1321,14 @@ export const DownloadsPage: React.FC = () => {
     if (isServerPaged) {
       return sortedTasks;
     }
-    const start = (currentSafePage - 1) * pageSize;
-    return sortedTasks.slice(start, start + pageSize);
+    return paginateSlice(sortedTasks, currentSafePage, pageSize);
   }, [sortedTasks, isServerPaged, currentSafePage, pageSize]);
 
   const paginatedGroups = useMemo(() => {
     if (isServerPaged) {
       return groupedSeries;
     }
-    const start = (currentSafePage - 1) * pageSize;
-    return groupedSeries.slice(start, start + pageSize);
+    return paginateSlice(groupedSeries, currentSafePage, pageSize);
   }, [groupedSeries, isServerPaged, currentSafePage, pageSize]);
 
   const activeCount = taskCounts.downloading ?? tasks.filter((t) => t.status === 'downloading' || t.status === 'merging').length;

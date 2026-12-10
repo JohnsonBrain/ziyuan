@@ -39,6 +39,8 @@ import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { countUsersByRole, filterUsers } from '../utils/userList';
+import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
 
 const SourcesPage = React.lazy(() => import('./SourcesPage').then((m) => ({ default: m.SourcesPage })));
 const SettingsPage = React.lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
@@ -241,24 +243,12 @@ export const AdminPage: React.FC = () => {
   };
 
   // Filtered users
-  const userCounts = useMemo(() => {
-    return {
-      all: users.length,
-      admin: users.filter((u) => u.role === 'admin').length,
-      user: users.filter((u) => u.role === 'user').length,
-    };
-  }, [users]);
+  const userCounts = useMemo(() => countUsersByRole(users), [users]);
 
-  const filteredUsers = useMemo(() => {
-    return users.filter((u) => {
-      if (roleFilter !== 'all' && u.role !== roleFilter) return false;
-      if (userSearchText.trim()) {
-        const q = userSearchText.toLowerCase();
-        return u.username.toLowerCase().includes(q);
-      }
-      return true;
-    });
-  }, [users, roleFilter, userSearchText]);
+  const filteredUsers = useMemo(
+    () => filterUsers(users, roleFilter, userSearchText),
+    [users, roleFilter, userSearchText]
+  );
 
   // Client-side user pagination
   const [userPage, setUserPage] = useState(1);
@@ -268,7 +258,7 @@ export const AdminPage: React.FC = () => {
     setUserPage(1);
   }, [userSearchText, roleFilter]);
 
-  const totalUserPages = Math.max(1, Math.ceil(filteredUsers.length / userPageSize));
+  const totalUserPages = pageCount(filteredUsers.length, userPageSize);
 
   useEffect(() => {
     if (userPage > totalUserPages) {
@@ -276,11 +266,11 @@ export const AdminPage: React.FC = () => {
     }
   }, [userPage, totalUserPages]);
 
-  const currentSafeUserPage = Math.max(1, Math.min(userPage, totalUserPages));
-  const pagedUsers = useMemo(() => {
-    const start = (currentSafeUserPage - 1) * userPageSize;
-    return filteredUsers.slice(start, start + userPageSize);
-  }, [filteredUsers, currentSafeUserPage, userPageSize]);
+  const currentSafeUserPage = clampPage(userPage, totalUserPages);
+  const pagedUsers = useMemo(
+    () => paginateSlice(filteredUsers, currentSafeUserPage, userPageSize),
+    [filteredUsers, currentSafeUserPage, userPageSize]
+  );
 
   // Format bytes helper
   const formatBytes = (bytes: number) => {

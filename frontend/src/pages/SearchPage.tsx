@@ -33,6 +33,8 @@ import { VideoCard } from '../components/VideoCard';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { deduplicateSources } from '../utils/source';
+import { filterAndSortResults } from '../utils/searchResults';
+import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
 import { WatchHistorySection } from '../components/search/WatchHistorySection';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { registerAutoMergeBatch } from '../utils/autoMerge';
@@ -47,59 +49,9 @@ interface SearchPageProps {
   onGoToDownloads: () => void;
 }
 
-const HOT_KEYWORDS = ['三体', '繁花', '庆余年', '周处除三害', '流浪地球', '狂飙', '肖申克的救赎', '白夜破晓'];
+import { HOT_KEYWORDS, matchHistorySuggestions, matchHotKeywordSuggestions } from '../utils/searchSuggestions';
 const CATEGORIES = ['全部', '电影', '电视剧', '短剧', '动漫', '综艺'];
 const YEARS = ['全部年份', '2026', '2025', '2024', '2023', '2022', '2021', '2020及更早'];
-
-// Smart semantic category mapping to bridge upstream CMS subgenre tags (e.g. "科幻片", "欧美剧", "日韩动画")
-const matchCategory = (typeName: string, category: string): boolean => {
-  if (!typeName) return false;
-  const tn = typeName.trim();
-  if (category === '全部') return true;
-
-  if (category === '电影') {
-    return (
-      tn.includes('电影') ||
-      tn.endsWith('片') ||
-      tn.includes('微电影') ||
-      tn.includes('动作') ||
-      tn.includes('喜剧') ||
-      tn.includes('科幻') ||
-      tn.includes('爱情') ||
-      tn.includes('剧情') ||
-      tn.includes('战争') ||
-      tn.includes('恐怖') ||
-      tn.includes('惊悚') ||
-      tn.includes('悬疑') ||
-      tn.includes('纪录')
-    );
-  }
-  if (category === '电视剧') {
-    return (
-      tn.includes('电视剧') ||
-      tn.includes('剧集') ||
-      tn.includes('国产剧') ||
-      tn.includes('欧美剧') ||
-      tn.includes('韩剧') ||
-      tn.includes('日剧') ||
-      tn.includes('港剧') ||
-      tn.includes('台剧') ||
-      tn.includes('泰剧') ||
-      tn.includes('海外剧') ||
-      (tn.endsWith('剧') && !tn.includes('短剧'))
-    );
-  }
-  if (category === '短剧') {
-    return tn.includes('短剧') || tn.includes('微剧') || tn.includes('爽剧');
-  }
-  if (category === '动漫') {
-    return tn.includes('动漫') || tn.includes('动画') || tn.includes('国漫') || tn.includes('日漫') || tn.includes('番剧');
-  }
-  if (category === '综艺') {
-    return tn.includes('综艺') || tn.includes('真人秀') || tn.includes('脱口秀') || tn.includes('晚会') || tn.includes('演艺');
-  }
-  return tn.includes(category);
-};
 
 type SortType = 'default' | 'sources' | 'year';
 
@@ -567,17 +519,15 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   }, [keyword, selectedCategory, selectedYear]);
 
   const trimmedKeyword = keyword.trim().toLowerCase();
-  const matchedHistory = useMemo(() => {
-    if (!trimmedKeyword) return history.slice(0, 8);
-    return history.filter((h) => h.toLowerCase().includes(trimmedKeyword)).slice(0, 6);
-  }, [history, trimmedKeyword]);
+  const matchedHistory = useMemo(
+    () => matchHistorySuggestions(history, trimmedKeyword),
+    [history, trimmedKeyword]
+  );
 
-  const matchedHotKeywords = useMemo(() => {
-    if (!trimmedKeyword) return [];
-    return HOT_KEYWORDS.filter(
-      (k) => k.toLowerCase().includes(trimmedKeyword) && !history.includes(k)
-    ).slice(0, 4);
-  }, [trimmedKeyword, history]);
+  const matchedHotKeywords = useMemo(
+    () => matchHotKeywordSuggestions(HOT_KEYWORDS, history, trimmedKeyword),
+    [trimmedKeyword, history]
+  );
 
   const allSuggestions = useMemo(() => {
     return [...matchedHistory, ...matchedHotKeywords];
@@ -920,53 +870,21 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   };
 
   // Filter and sort results
-  const filteredAndSortedResults = useMemo(() => {
-    if (selectedCategory === '观看历史') return [];
-    const baseList = selectedCategory === '我的追剧' ? favorites : results;
-
-    let list = baseList.filter((item) => {
-      // Category filter with semantic subgenre matching
-      if (
-        selectedCategory !== '全部' &&
-        selectedCategory !== '我的追剧' &&
-        selectedCategory !== '观看历史' &&
-        !matchCategory(item.typeName, selectedCategory)
-      ) {
-        return false;
-      }
-      // Year filter
-      if (selectedYear !== '全部年份') {
-        const yStr = String(item.year || '').trim();
-        if (!yStr) return false;
-        if (selectedYear === '2020及更早') {
-          const y = parseInt(yStr, 10);
-          if (isNaN(y) || y > 2020) return false;
-        } else if (!yStr.includes(selectedYear)) {
-          return false;
-        }
-      }
-      // Source site filter (only applies to search results)
-      if (selectedCategory !== '我的追剧' && selectedSourceFilter !== '全部来源') {
-        const hasSource = (item.sources || []).some((s) => s.sourceName === selectedSourceFilter);
-        if (!hasSource) return false;
-      }
-      return true;
-    });
-
-    // Sorting
-    if (sortBy === 'sources') {
-      list = [...list].sort((a, b) => b.sources.length - a.sources.length);
-    } else if (sortBy === 'year') {
-      list = [...list].sort((a, b) => (b.year || '').localeCompare(a.year || ''));
-    }
-
-    return list;
-  }, [results, favorites, selectedCategory, selectedYear, sortBy, selectedSourceFilter]);
+  const filteredAndSortedResults = useMemo(
+    () =>
+      filterAndSortResults(results, favorites, {
+        category: selectedCategory,
+        year: selectedYear,
+        sourceFilter: selectedSourceFilter,
+        sortBy,
+      }),
+    [results, favorites, selectedCategory, selectedYear, sortBy, selectedSourceFilter]
+  );
 
   // Pagination calculation
   const totalItems = filteredAndSortedResults.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-  const currentSafePage = Math.max(1, Math.min(currentPage, totalPages));
+  const totalPages = pageCount(totalItems, pageSize);
+  const currentSafePage = clampPage(currentPage, totalPages);
 
   useEffect(() => {
     if (currentPage > totalPages) {
@@ -976,10 +894,10 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     }
   }, [currentPage, totalPages]);
 
-  const paginatedResults = useMemo(() => {
-    const start = (currentSafePage - 1) * pageSize;
-    return filteredAndSortedResults.slice(start, start + pageSize);
-  }, [filteredAndSortedResults, currentSafePage, pageSize]);
+  const paginatedResults = useMemo(
+    () => paginateSlice(filteredAndSortedResults, currentSafePage, pageSize),
+    [filteredAndSortedResults, currentSafePage, pageSize]
+  );
 
   return (
     <div className="space-y-7">
