@@ -47,6 +47,8 @@ import { api } from '../services/api';
 import { PlayerHeader } from './player/PlayerHeader';
 import { EpisodeDrawer } from './player/EpisodeDrawer';
 import { PlayerShortcutsModal } from './player/PlayerShortcutsModal';
+import { usePlayerKeyboardShortcuts } from './player/usePlayerKeyboardShortcuts';
+import { usePlayerProgressPersistence } from './player/usePlayerProgressPersistence';
 
 interface VideoPlayerModalProps {
   detail: VideoDetail;
@@ -1577,43 +1579,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   };
 
-  const flushSaveTime = (isBeacon = false) => {
-    if (videoRef.current && videoRef.current.currentTime > 5) {
-      const cur = videoRef.current.currentTime;
-      const dur = videoRef.current.duration || 0;
-      try {
-        localStorage.setItem(progressKey, String(cur));
-        localStorage.setItem(`zy_prog_title_${detail.vodName.trim()}_${currentEp.name}`, String(cur));
-      } catch (_) {}
-      syncWatchHistoryToCloud(cur, dur, isBeacon);
-    }
-  };
-
-  // Latest-ref: the unload listeners below are re-registered per episode, but must always
-  // persist via the current flushSaveTime closure.
-  const flushSaveTimeRef = useRef(flushSaveTime);
-  flushSaveTimeRef.current = flushSaveTime;
-
-  // Save exact progress immediately upon tab unload, pagehide, or mobile app backgrounding via keepalive fetch
-  useEffect(() => {
-    const handleUnload = () => {
-      flushSaveTimeRef.current(true);
-    };
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        flushSaveTimeRef.current(true);
-      }
-    };
-    window.addEventListener('beforeunload', handleUnload);
-    window.addEventListener('pagehide', handleUnload);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      window.removeEventListener('beforeunload', handleUnload);
-      window.removeEventListener('pagehide', handleUnload);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      handleUnload();
-    };
-  }, [progressKey, detail.vodName, currentEp.name, detail.sourceName, detail.vodPic]);
+  const { flushSaveTime } = usePlayerProgressPersistence({
+    videoRef,
+    progressKey,
+    titleProgressKey: `zy_prog_title_${detail.vodName.trim()}_${currentEp.name}`,
+    syncWatchHistoryToCloud,
+  });
 
   const handleVolumeChange = () => {
     if (videoRef.current) {
@@ -1797,291 +1768,39 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     };
   });
 
-  // Latest handler refs: the global keyboard listener below is registered once per
-  // lock/close change, but shortcut closures must read the current episode/settings state.
-  const shortcutHandlersRef = useRef({
-    adjustPlaybackRate,
-    cancelNextEpCountdown,
-    cycleAspectRatio,
-    cycleAudioGain,
-    handleCaptureSnapshot,
-    handleNextEp,
-    handleSkipIntro,
-    handleSubtitleChange,
-    handleTogglePiP,
-    proceedToNextEpisodeImmediately,
-    toggleAutoPlayNext,
-    toggleMaximized,
+  usePlayerKeyboardShortcuts({
+    videoRef,
+    menusRef,
+    longPressTimerRef,
+    prevRateBeforeLongPressRef,
+    isLongPressingSpeed,
+    setIsLongPressingSpeed,
+    onClose,
+    info,
+    setShowHelpModal,
+    setShowEpisodeDrawer,
+    setIsScreenLocked,
+    setShowLevelMenu,
+    setShowAudioMenu,
+    setShowSubtitleMenu,
+    setVolume,
+    setMuted,
+    handlers: {
+      adjustPlaybackRate,
+      cancelNextEpCountdown,
+      cycleAspectRatio,
+      cycleAudioGain,
+      handleCaptureSnapshot,
+      handleFullscreen,
+      handleNextEp,
+      handleSkipIntro,
+      handleSubtitleChange,
+      handleTogglePiP,
+      proceedToNextEpisodeImmediately,
+      toggleAutoPlayNext,
+      toggleMaximized,
+    },
   });
-  shortcutHandlersRef.current = {
-    adjustPlaybackRate,
-    cancelNextEpCountdown,
-    cycleAspectRatio,
-    cycleAudioGain,
-    handleCaptureSnapshot,
-    handleNextEp,
-    handleSkipIntro,
-    handleSubtitleChange,
-    handleTogglePiP,
-    proceedToNextEpisodeImmediately,
-    toggleAutoPlayNext,
-    toggleMaximized,
-  };
-
-  // Keyboard Shortcuts Support: Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, F, M, Escape
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't intercept if user is typing in an input/textarea
-      const target = e.target as HTMLElement;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
-        return;
-      }
-
-      const video = videoRef.current;
-      if (!video) return;
-
-      if (menusRef.current.isScreenLocked && e.code !== 'Escape') {
-        return;
-      }
-
-      if (e.key === '?') {
-        e.preventDefault();
-        setShowHelpModal((prev) => !prev);
-        return;
-      }
-
-      switch (e.code) {
-        case 'Space':
-          e.preventDefault();
-          if (e.repeat) {
-            // Holding Space: boost playback speed to 2.0x!
-            if (!isLongPressingSpeed && videoRef.current) {
-              prevRateBeforeLongPressRef.current = videoRef.current.playbackRate || 1.0;
-              videoRef.current.playbackRate = 2.0;
-              setIsLongPressingSpeed(true);
-            }
-            return;
-          }
-          if (isLongPressingSpeed) {
-            return;
-          }
-          if (video.paused) {
-            video.play().catch(() => {});
-          } else {
-            video.pause();
-          }
-          break;
-
-        case 'ArrowLeft':
-          e.preventDefault();
-          video.currentTime = Math.max(0, video.currentTime - 5);
-          info(`快退: ${formatTime(video.currentTime)}`);
-          break;
-
-        case 'ArrowRight':
-          e.preventDefault();
-          if (e.shiftKey) {
-            shortcutHandlersRef.current.handleSkipIntro();
-          } else {
-            video.currentTime = Math.min(video.duration || 999999, video.currentTime + 5);
-            info(`快进: ${formatTime(video.currentTime)}`);
-          }
-          break;
-
-        case 'KeyP':
-          e.preventDefault();
-          shortcutHandlersRef.current.handleTogglePiP();
-          break;
-
-        case 'ArrowUp': {
-          e.preventDefault();
-          const nextUp = Math.min(1.0, Number((video.volume + 0.1).toFixed(2)));
-          video.volume = nextUp;
-          video.muted = false;
-          setVolume(nextUp);
-          setMuted(false);
-          try {
-            localStorage.setItem('zy_player_volume', String(nextUp));
-            localStorage.setItem('zy_player_muted', 'false');
-          } catch (_) {}
-          info(`音量: ${Math.round(nextUp * 100)}%`);
-          break;
-        }
-
-        case 'ArrowDown': {
-          e.preventDefault();
-          const nextDown = Math.max(0, Number((video.volume - 0.1).toFixed(2)));
-          video.volume = nextDown;
-          setVolume(nextDown);
-          try {
-            localStorage.setItem('zy_player_volume', String(nextDown));
-          } catch (_) {}
-          info(`音量: ${Math.round(nextDown * 100)}%`);
-          break;
-        }
-
-        case 'KeyF':
-          e.preventDefault();
-          handleFullscreen();
-          break;
-
-        case 'KeyM':
-          e.preventDefault();
-          video.muted = !video.muted;
-          setMuted(video.muted);
-          try {
-            localStorage.setItem('zy_player_muted', String(video.muted));
-          } catch (_) {}
-          info(video.muted ? '已静音' : '已取消静音');
-          break;
-
-        case 'KeyC':
-          e.preventDefault();
-          if (menusRef.current.currentSubtitle !== -1) {
-            shortcutHandlersRef.current.handleSubtitleChange(-1);
-            info('字幕已关闭 (快捷键: C)');
-          } else if (menusRef.current.availableSubtitles.length > 0) {
-            shortcutHandlersRef.current.handleSubtitleChange(0);
-            info(`字幕已开启: ${menusRef.current.availableSubtitles[0].name} (快捷键: C)`);
-          } else if (menusRef.current.customSubtitleName) {
-            shortcutHandlersRef.current.handleSubtitleChange(-2);
-            info(`已开启外挂字幕: ${menusRef.current.customSubtitleName} (快捷键: C)`);
-          } else {
-            info('当前无可用字幕轨，可点击右下角按钮导入本地字幕');
-          }
-          break;
-
-        case 'KeyR':
-          e.preventDefault();
-          shortcutHandlersRef.current.cycleAspectRatio();
-          break;
-
-        case 'KeyB':
-          e.preventDefault();
-          shortcutHandlersRef.current.cycleAudioGain();
-          break;
-
-        case 'BracketLeft':
-          e.preventDefault();
-          shortcutHandlersRef.current.adjustPlaybackRate(-0.1);
-          break;
-
-        case 'BracketRight':
-          e.preventDefault();
-          shortcutHandlersRef.current.adjustPlaybackRate(0.1);
-          break;
-
-        case 'Slash':
-          if (e.shiftKey) {
-            e.preventDefault();
-            setShowHelpModal((prev) => !prev);
-          }
-          break;
-
-        case 'KeyH':
-          e.preventDefault();
-          setShowHelpModal((prev) => !prev);
-          break;
-
-        case 'KeyT':
-          e.preventDefault();
-          shortcutHandlersRef.current.toggleMaximized();
-          break;
-
-        case 'KeyA':
-          e.preventDefault();
-          shortcutHandlersRef.current.toggleAutoPlayNext();
-          break;
-
-        case 'KeyN':
-          e.preventDefault();
-          shortcutHandlersRef.current.handleNextEp();
-          break;
-
-        case 'KeyS':
-          e.preventDefault();
-          shortcutHandlersRef.current.handleCaptureSnapshot();
-          break;
-
-        case 'KeyE':
-          e.preventDefault();
-          setShowEpisodeDrawer((prev) => {
-            const next = !prev;
-            info(next ? '已开启选集列表' : '已关闭选集列表');
-            return next;
-          });
-          break;
-
-        case 'Enter':
-          if (menusRef.current.nextEpCountdown !== null) {
-            e.preventDefault();
-            shortcutHandlersRef.current.proceedToNextEpisodeImmediately();
-          }
-          break;
-
-        case 'Escape':
-          e.preventDefault();
-          if (menusRef.current.isScreenLocked) {
-            setIsScreenLocked(false);
-            info('已退出屏幕锁定');
-          } else if (menusRef.current.showEpisodeDrawer) {
-            setShowEpisodeDrawer(false);
-          } else if (menusRef.current.nextEpCountdown !== null) {
-            shortcutHandlersRef.current.cancelNextEpCountdown();
-          } else if (menusRef.current.showHelpModal) {
-            setShowHelpModal(false);
-          } else if (menusRef.current.showLevelMenu) {
-            setShowLevelMenu(false);
-          } else if (menusRef.current.showAudioMenu) {
-            setShowAudioMenu(false);
-          } else if (menusRef.current.showSubtitleMenu) {
-            setShowSubtitleMenu(false);
-          } else {
-            onClose();
-          }
-          break;
-      }
-    };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        if (isLongPressingSpeed && videoRef.current) {
-          videoRef.current.playbackRate = prevRateBeforeLongPressRef.current;
-          setIsLongPressingSpeed(false);
-        }
-      }
-    };
-
-    const handleGlobalMouseUp = () => {
-      if (longPressTimerRef.current) {
-        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-      if (isLongPressingSpeed) {
-        if (videoRef.current) {
-          videoRef.current.playbackRate = prevRateBeforeLongPressRef.current;
-        }
-        setIsLongPressingSpeed(false);
-      }
-    };
-
-    const handleWindowBlur = () => {
-      handleGlobalMouseUp();
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('mouseup', handleGlobalMouseUp);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('mouseup', handleGlobalMouseUp);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-    // Shortcut handlers are read through shortcutHandlersRef so the listener only needs to
-    // re-register when lock/long-press state or close callback changes.
-  }, [onClose, isLongPressingSpeed, info]);
 
   return (
     <div
