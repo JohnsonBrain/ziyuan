@@ -6,6 +6,20 @@ export interface SSEOptions {
   checkAuthError: (res: Response, json: { code?: number; message?: string }) => void;
 }
 
+export const SSE_RECONNECT_BASE_MS = 2000;
+export const SSE_RECONNECT_MAX_MS = 60000;
+
+/**
+ * Exponential backoff with jitter for reconnect delays. Without it, every tab retries
+ * on a fixed 3–5s cadence while the backend restarts, multiplying load at the worst time.
+ */
+export function sseReconnectDelayMs(attempt: number, random: () => number = Math.random): number {
+  const exp = Math.min(Math.max(attempt, 0), 5);
+  const base = Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_BASE_MS * 2 ** exp);
+  const jitter = base * 0.2 * random();
+  return Math.round(base + jitter);
+}
+
 export class SSEClientManager {
   private readonly baseUrl: string;
   private readonly getAuthHeaders: SSEOptions['getAuthHeaders'];
@@ -16,6 +30,7 @@ export class SSEClientManager {
   private currentToken: string | null = null;
   private lastProbeTime = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   private connecting = false;
   // Tracks whether this manager has ever successfully connected. On every subsequent
   // (re)open we notify the app so it can re-fetch task state missed while offline.
@@ -52,14 +67,29 @@ export class SSEClientManager {
     }
   }
 
-  private scheduleReconnect(delayMs: number): void {
+  private scheduleReconnect(): void {
     if (this.reconnectTimer || this.eventSource || this.connecting) return;
     if (this.listeners.size === 0) return;
     if (!localStorage.getItem('zy_auth_token')) return;
+    const delay = sseReconnectDelayMs(this.reconnectAttempts);
+    this.reconnectAttempts += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       void this.ensureConnection();
-    }, delayMs);
+    }, delay);
+  }
+
+  /** Called when the browser regains network: skip the pending backoff and retry now. */
+  public handleOnline(): void {
+    this.reconnectAttempts = 0;
+    if (this.eventSource || this.connecting) return;
+    if (this.listeners.size === 0) return;
+    if (!localStorage.getItem('zy_auth_token')) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    void this.ensureConnection();
   }
 
   // EventSource cannot set an Authorization header, so each connection first mints a
@@ -102,7 +132,7 @@ export class SSEClientManager {
       return;
     }
     if (!ticket) {
-      this.scheduleReconnect(5000);
+      this.scheduleReconnect();
       return;
     }
 
@@ -113,6 +143,7 @@ export class SSEClientManager {
       this.eventSource = new EventSource(url);
 
       this.eventSource.onopen = () => {
+        this.reconnectAttempts = 0;
         if (this.hasOpenedOnce && typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('zy_sse_reconnected'));
         }
@@ -154,14 +185,14 @@ export class SSEClientManager {
 
         if (this.eventSource && this.eventSource.readyState === EventSource.CLOSED) {
           this.closeConnection();
-          this.scheduleReconnect(3000);
+          this.scheduleReconnect();
         }
       };
     } catch (err) {
       console.warn('Failed to initialize EventSource:', err);
       this.eventSource = null;
       this.currentToken = null;
-      this.scheduleReconnect(5000);
+      this.scheduleReconnect();
     }
   }
 
@@ -189,6 +220,9 @@ export function createSSEManager(opts: SSEOptions): SSEClientManager {
     });
     window.addEventListener('zy_auth_changed', () => {
       manager.refreshTokenConnection();
+    });
+    window.addEventListener('online', () => {
+      manager.handleOnline();
     });
   }
   return manager;
