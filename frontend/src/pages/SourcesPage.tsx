@@ -4,6 +4,7 @@ import React,
   { useEffect,
   useState,
   useMemo,
+  useCallback,
   useRef } from 'react';
 import {
   Server,
@@ -100,7 +101,7 @@ export const SourcesPage: React.FC = () => {
   } | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
 
-  const fetchSources = async () => {
+  const fetchSources = useCallback(async () => {
     try {
       const data = await api.getSources(false);
       setSources(data);
@@ -113,11 +114,11 @@ export const SourcesPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [error]);
 
   useEffect(() => {
     fetchSources();
-  }, []);
+  }, [fetchSources]);
 
   useEffect(() => {
     if (!showAddModal) return;

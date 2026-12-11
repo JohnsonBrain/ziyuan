@@ -3,7 +3,8 @@ import {
 import React,
   { useEffect,
   useState,
-  useMemo } from 'react';
+  useMemo,
+  useCallback } from 'react';
 import {
   ShieldAlert,
   Users,
@@ -84,7 +85,7 @@ export const AdminPage: React.FC = () => {
   const [deleteTargetUser, setDeleteTargetUser] = useState<User | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
 
-  const fetchAdminData = async () => {
+  const fetchAdminData = useCallback(async () => {
     if (!isAdmin) return;
     try {
       const [sData, uData, hData] = await Promise.all([
@@ -103,7 +104,7 @@ export const AdminPage: React.FC = () => {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, [isAdmin, error]);
 
   const handleRunDiagnostic = async () => {
     setHealthLoading(true);
@@ -120,7 +121,7 @@ export const AdminPage: React.FC = () => {
 
   useEffect(() => {
     fetchAdminData();
-  }, [isAdmin]);
+  }, [fetchAdminData]);
 
   useEffect(() => {
     if (!showAddUserModal) return;

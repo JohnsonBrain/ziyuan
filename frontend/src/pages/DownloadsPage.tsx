@@ -360,6 +360,11 @@ export const DownloadsPage: React.FC = () => {
     if (seq === fetchSeqRef.current) fetchDiskSpace();
   };
 
+  // Latest-ref so long-lived listeners (SSE, reconnect, pagination effects) always call
+  // the current implementation with fresh filter/user state without re-subscribing.
+  const fetchTasksRef = useRef(fetchTasks);
+  fetchTasksRef.current = fetchTasks;
+
   // Reset pagination to page 1 whenever filter criteria (tab, search query, or page size) change
   const prevFilterRef = useRef({ filterTab, debouncedSearchText, pageSize });
   useEffect(() => {
@@ -374,7 +379,7 @@ export const DownloadsPage: React.FC = () => {
   }, [filterTab, debouncedSearchText, pageSize]);
 
   useEffect(() => {
-    fetchTasks(filterTab, currentPage, pageSize, debouncedSearchText);
+    fetchTasksRef.current(filterTab, currentPage, pageSize, debouncedSearchText);
   }, [filterTab, currentPage, pageSize, debouncedSearchText]);
 
   // Run the client-side auto-merge queue once per session instead of on every list
@@ -387,7 +392,7 @@ export const DownloadsPage: React.FC = () => {
     let cancelled = false;
     let lastLoadedAt = 0;
     const loadMediaToken = async (force = true) => {
-      if (!user && !localStorage.getItem('zy_auth_token')) return;
+      if (!user?.id && !localStorage.getItem('zy_auth_token')) return;
       // Foreground switches are frequent; only re-fetch once the cached token is old enough.
       if (!force && Date.now() - lastLoadedAt < 5 * 60 * 1000) return;
       try {
@@ -431,7 +436,7 @@ export const DownloadsPage: React.FC = () => {
 
     const handleAuthChanged = () => {
       setCurrentPage(1);
-      fetchTasks(filterTabRef.current, 1, pageSizeRef.current, debouncedSearchTextRef.current);
+      fetchTasksRef.current(filterTabRef.current, 1, pageSizeRef.current, debouncedSearchTextRef.current);
     };
     window.addEventListener('zy_auth_changed', handleAuthChanged);
 
@@ -446,7 +451,7 @@ export const DownloadsPage: React.FC = () => {
       if (refreshUnknownTimer) return;
       refreshUnknownTimer = setTimeout(() => {
         refreshUnknownTimer = null;
-        fetchTasks(filterTabRef.current, currentPageRef.current, pageSizeRef.current, debouncedSearchTextRef.current);
+        fetchTasksRef.current(filterTabRef.current, currentPageRef.current, pageSizeRef.current, debouncedSearchTextRef.current);
       }, 1000);
     };
 
@@ -588,14 +593,14 @@ export const DownloadsPage: React.FC = () => {
       if (throttleTimer) clearTimeout(throttleTimer);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [user?.id]);
+  }, [user?.id, triggerAutoMergeCheck]);
 
   // After an SSE reconnect, re-fetch the current view to recover any terminal events
   // (completed/failed/merging) that were lost while the connection was down.
   useEffect(() => {
     if (!user) return;
     const handleSSEReconnected = () => {
-      fetchTasks(filterTabRef.current, currentPageRef.current, pageSizeRef.current, debouncedSearchTextRef.current);
+      fetchTasksRef.current(filterTabRef.current, currentPageRef.current, pageSizeRef.current, debouncedSearchTextRef.current);
     };
     window.addEventListener('zy_sse_reconnected', handleSSEReconnected);
     return () => window.removeEventListener('zy_sse_reconnected', handleSSEReconnected);

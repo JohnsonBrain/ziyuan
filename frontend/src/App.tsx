@@ -91,7 +91,7 @@ export const AppContent: React.FC = () => {
           scrollPositions.current[tab] = Number(saved) || 0;
         }
       });
-      const currentScroll = scrollPositions.current[activeTab] || 0;
+      const currentScroll = scrollPositions.current[activeTabRef.current] || 0;
       if (currentScroll > 0) {
         requestAnimationFrame(() => {
           window.scrollTo({ top: currentScroll, behavior: 'instant' as ScrollBehavior });

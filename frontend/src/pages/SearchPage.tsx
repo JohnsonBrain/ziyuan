@@ -286,8 +286,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   const [watchHistoryList, setWatchHistoryList] = useState<WatchHistory[]>([]);
   const [watchHistoryLoading, setWatchHistoryLoading] = useState(false);
 
-  const fetchWatchHistory = async () => {
-    if (!user) {
+  const fetchWatchHistory = useCallback(async () => {
+    if (!user?.id) {
       setWatchHistoryList([]);
       return;
     }
@@ -300,17 +300,17 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     } finally {
       setWatchHistoryLoading(false);
     }
-  };
+  }, [user?.id]);
 
   useEffect(() => {
-    if (user) {
+    if (user?.id) {
       fetchWatchHistory();
       api.getDownloadTasks().then(tasks => setExistingTasks(tasks || [])).catch(() => {});
     } else {
       setWatchHistoryList([]);
       setExistingTasks([]);
     }
-  }, [user?.id]);
+  }, [user?.id, fetchWatchHistory]);
 
   const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
@@ -455,6 +455,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   }, []);
 
   // Deep linking: restore query params from URL search query on mount and support browser back/forward
+  // The popstate listener is registered once, so it must call the latest handleSearch.
+  const handleSearchRef = useRef<(q: string) => void>(() => {});
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -469,7 +471,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       }
       if (q && q.trim()) {
         setKeyword(q.trim());
-        handleSearch(q.trim());
+        handleSearchRef.current(q.trim());
       }
     } catch (_) {}
 
@@ -480,7 +482,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
         setSelectedCategory(category);
         setSelectedYear(year);
         if (q) {
-          handleSearch(q);
+          handleSearchRef.current(q);
         }
       } catch (_) {}
     };
@@ -666,6 +668,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     }
   };
 
+  handleSearchRef.current = handleSearch;
+
   const handleLoadMoreUpstream = async () => {
     const q = keyword.trim();
     if (!q || loading || loadingMoreUpstream || !hasMoreUpstream) return;
@@ -726,7 +730,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     }
   };
 
-  const fetchVideoDetailWithFallback = async (
+  const fetchVideoDetailWithFallback = useCallback(async (
     video: AggregatedVideo,
     targetSource?: AggregatedSource
   ): Promise<VideoDetail> => {
@@ -752,7 +756,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       }
     }
     throw new Error(lastError ? getErrorMessage(lastError) : '所有聚合线路均未响应');
-  };
+  }, [info]);
 
   const handleOpenPlay = useCallback(async (video: AggregatedVideo, specificSource?: AggregatedSource) => {
     // Explicitly reset initial episode anchor to isolate from previous watch history clicks
@@ -775,7 +779,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     } finally {
       setDetailLoading(false);
     }
-  }, [error]);
+  }, [error, fetchVideoDetailWithFallback]);
 
   const handleOpenDownload = useCallback(async (video: AggregatedVideo, specificSource?: AggregatedSource) => {
     setPlayingInitialEp(undefined);
@@ -801,7 +805,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     } finally {
       setDetailLoading(false);
     }
-  }, [error]);
+  }, [error, fetchVideoDetailWithFallback]);
 
   const handleSwitchSourceInModal = async (source: AggregatedSource) => {
     if (!activeVideo) return;

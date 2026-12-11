@@ -492,7 +492,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         setActiveEpisodeChunk(targetChunk.chunkIdx);
       }
     }
-  }, [currentEpIdx, episodeChunks]);
+  }, [currentEpIdx, episodeChunks, activeEpisodeChunk]);
 
   // Auto scroll to active episode in main grid
   useEffect(() => {
@@ -541,7 +541,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       }
       pendingResumeEpNameRef.current = null;
     }
-  }, [detail, activePlaylist]);
+  }, [detail, activePlaylist, currentEpIdx]);
 
   // Guard against out-of-bounds episode index when switching sources or playlists with varying episode counts
   useEffect(() => {
@@ -1390,11 +1390,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     return () => {
       applySavedTimeRef.current = null;
-      if (videoRef.current) {
-        try {
-          videoRef.current.pause();
-        } catch (_) {}
-      }
+      try {
+        video.pause();
+      } catch (_) {}
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -1420,19 +1418,26 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       setCustomSubtitleName(null);
       rawCustomVttRef.current = '';
     };
+    // Volume/muted/rate/skip-intro are applied as a snapshot when an episode loads on purpose:
+    // adding them here would tear down and re-create the HLS session whenever the user nudges
+    // the volume. Later changes are handled by their dedicated effects.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentEpIdx, currentPlaylistIdx, currentEp?.url, streamReloadKey, videoEpoch]);
 
   useEffect(() => {
+    // The <video> element is recreated when videoEpoch changes (see key={videoEpoch}),
+    // so bind this cleanup to the element that was current for this epoch.
+    const video = videoRef.current;
     return () => {
       // Exit Picture-in-Picture mode if active to prevent orphaned floating window
       if (typeof document !== 'undefined' && document.pictureInPictureElement) {
         document.exitPictureInPicture().catch(() => {});
       }
-      if (videoRef.current) {
+      if (video) {
         try {
-          videoRef.current.pause();
-          videoRef.current.removeAttribute('src');
-          videoRef.current.load();
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
         } catch (_) {}
       }
       if (virtualM3u8UrlRef.current) {
@@ -1444,7 +1449,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         customSubtitleUrlRef.current = null;
       }
     };
-  }, []);
+  }, [videoEpoch]);
 
   // Auto-play next episode settings & states
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(() => {
@@ -1584,14 +1589,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   };
 
+  // Latest-ref: the unload listeners below are re-registered per episode, but must always
+  // persist via the current flushSaveTime closure.
+  const flushSaveTimeRef = useRef(flushSaveTime);
+  flushSaveTimeRef.current = flushSaveTime;
+
   // Save exact progress immediately upon tab unload, pagehide, or mobile app backgrounding via keepalive fetch
   useEffect(() => {
     const handleUnload = () => {
-      flushSaveTime(true);
+      flushSaveTimeRef.current(true);
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        flushSaveTime(true);
+        flushSaveTimeRef.current(true);
       }
     };
     window.addEventListener('beforeunload', handleUnload);
@@ -1787,6 +1797,37 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     };
   });
 
+  // Latest handler refs: the global keyboard listener below is registered once per
+  // lock/close change, but shortcut closures must read the current episode/settings state.
+  const shortcutHandlersRef = useRef({
+    adjustPlaybackRate,
+    cancelNextEpCountdown,
+    cycleAspectRatio,
+    cycleAudioGain,
+    handleCaptureSnapshot,
+    handleNextEp,
+    handleSkipIntro,
+    handleSubtitleChange,
+    handleTogglePiP,
+    proceedToNextEpisodeImmediately,
+    toggleAutoPlayNext,
+    toggleMaximized,
+  });
+  shortcutHandlersRef.current = {
+    adjustPlaybackRate,
+    cancelNextEpCountdown,
+    cycleAspectRatio,
+    cycleAudioGain,
+    handleCaptureSnapshot,
+    handleNextEp,
+    handleSkipIntro,
+    handleSubtitleChange,
+    handleTogglePiP,
+    proceedToNextEpisodeImmediately,
+    toggleAutoPlayNext,
+    toggleMaximized,
+  };
+
   // Keyboard Shortcuts Support: Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, F, M, Escape
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1840,7 +1881,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         case 'ArrowRight':
           e.preventDefault();
           if (e.shiftKey) {
-            handleSkipIntro();
+            shortcutHandlersRef.current.handleSkipIntro();
           } else {
             video.currentTime = Math.min(video.duration || 999999, video.currentTime + 5);
             info(`快进: ${formatTime(video.currentTime)}`);
@@ -1849,7 +1890,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         case 'KeyP':
           e.preventDefault();
-          handleTogglePiP();
+          shortcutHandlersRef.current.handleTogglePiP();
           break;
 
         case 'ArrowUp': {
@@ -1897,13 +1938,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         case 'KeyC':
           e.preventDefault();
           if (menusRef.current.currentSubtitle !== -1) {
-            handleSubtitleChange(-1);
+            shortcutHandlersRef.current.handleSubtitleChange(-1);
             info('字幕已关闭 (快捷键: C)');
           } else if (menusRef.current.availableSubtitles.length > 0) {
-            handleSubtitleChange(0);
+            shortcutHandlersRef.current.handleSubtitleChange(0);
             info(`字幕已开启: ${menusRef.current.availableSubtitles[0].name} (快捷键: C)`);
           } else if (menusRef.current.customSubtitleName) {
-            handleSubtitleChange(-2);
+            shortcutHandlersRef.current.handleSubtitleChange(-2);
             info(`已开启外挂字幕: ${menusRef.current.customSubtitleName} (快捷键: C)`);
           } else {
             info('当前无可用字幕轨，可点击右下角按钮导入本地字幕');
@@ -1912,22 +1953,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         case 'KeyR':
           e.preventDefault();
-          cycleAspectRatio();
+          shortcutHandlersRef.current.cycleAspectRatio();
           break;
 
         case 'KeyB':
           e.preventDefault();
-          cycleAudioGain();
+          shortcutHandlersRef.current.cycleAudioGain();
           break;
 
         case 'BracketLeft':
           e.preventDefault();
-          adjustPlaybackRate(-0.1);
+          shortcutHandlersRef.current.adjustPlaybackRate(-0.1);
           break;
 
         case 'BracketRight':
           e.preventDefault();
-          adjustPlaybackRate(0.1);
+          shortcutHandlersRef.current.adjustPlaybackRate(0.1);
           break;
 
         case 'Slash':
@@ -1944,22 +1985,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         case 'KeyT':
           e.preventDefault();
-          toggleMaximized();
+          shortcutHandlersRef.current.toggleMaximized();
           break;
 
         case 'KeyA':
           e.preventDefault();
-          toggleAutoPlayNext();
+          shortcutHandlersRef.current.toggleAutoPlayNext();
           break;
 
         case 'KeyN':
           e.preventDefault();
-          handleNextEp();
+          shortcutHandlersRef.current.handleNextEp();
           break;
 
         case 'KeyS':
           e.preventDefault();
-          handleCaptureSnapshot();
+          shortcutHandlersRef.current.handleCaptureSnapshot();
           break;
 
         case 'KeyE':
@@ -1974,7 +2015,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         case 'Enter':
           if (menusRef.current.nextEpCountdown !== null) {
             e.preventDefault();
-            proceedToNextEpisodeImmediately();
+            shortcutHandlersRef.current.proceedToNextEpisodeImmediately();
           }
           break;
 
@@ -1986,7 +2027,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           } else if (menusRef.current.showEpisodeDrawer) {
             setShowEpisodeDrawer(false);
           } else if (menusRef.current.nextEpCountdown !== null) {
-            cancelNextEpCountdown();
+            shortcutHandlersRef.current.cancelNextEpCountdown();
           } else if (menusRef.current.showHelpModal) {
             setShowHelpModal(false);
           } else if (menusRef.current.showLevelMenu) {
@@ -2038,7 +2079,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       window.removeEventListener('mouseup', handleGlobalMouseUp);
       window.removeEventListener('blur', handleWindowBlur);
     };
-  }, [onClose, isLongPressingSpeed]);
+    // Shortcut handlers are read through shortcutHandlersRef so the listener only needs to
+    // re-register when lock/long-press state or close callback changes.
+  }, [onClose, isLongPressingSpeed, info]);
 
   return (
     <div
