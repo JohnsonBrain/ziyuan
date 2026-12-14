@@ -139,16 +139,24 @@ func (s *DB) BatchToggleSources(ids []string, enabled bool) (int64, error) {
 	return affected, err
 }
 
-func (s *DB) UpdateSourceLatency(id string, latencyMs int64, totalResources ...int) error {
+func (s *DB) UpdateSourceLatency(src model.Source, started time.Time, latencyMs int64, totalResources *int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(totalResources) > 0 && totalResources[0] > 0 {
-		_, err := s.db.Exec("UPDATE sources SET latency_ms = ?, total_resources = ?, last_check_at = ? WHERE id = ?", latencyMs, totalResources[0], time.Now(), id)
+	result, err := s.db.Exec(`UPDATE sources SET latency_ms = ?, total_resources = COALESCE(?, total_resources), last_check_at = ?
+		WHERE id = ? AND api_url = ? AND (last_check_at IS NULL OR last_check_at <= ?)`,
+		latencyMs, totalResources, started, src.ID, src.API, started)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec("UPDATE sources SET latency_ms = ?, last_check_at = ? WHERE id = ?", latencyMs, time.Now(), id)
-	return err
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *DB) AddSource(src model.Source) error {

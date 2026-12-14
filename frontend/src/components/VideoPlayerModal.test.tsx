@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { act, render, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import type { VideoDetail } from '../types';
 
 const hlsMock = vi.hoisted(() => {
@@ -52,8 +52,10 @@ const hlsMock = vi.hoisted(() => {
 
 vi.mock('hls.js', () => ({ default: hlsMock.HlsMock }));
 
+type HistoryEntry = { episodeName: string; progressSeconds: number };
+
 const apiMock = vi.hoisted(() => ({
-  getVideoWatchHistory: vi.fn(async () => []),
+  getVideoWatchHistory: vi.fn(async (): Promise<HistoryEntry[]> => []),
   saveWatchHistory: vi.fn(async () => undefined),
 }));
 vi.mock('../services/api', () => ({ api: apiMock }));
@@ -185,6 +187,23 @@ describe('VideoPlayerModal interactions', () => {
 
     await waitFor(() => expect(hlsMock.instances.length).toBe(2));
     expect(hlsMock.instances[1].lastSource).toBe('https://cdn.example.com/t/2.m3u8');
+  });
+
+  it('ignores late history from the previous episode after restoring the next one', async () => {
+    let finishFirst!: (history: HistoryEntry[]) => void;
+    const first = new Promise<HistoryEntry[]>((resolve) => { finishFirst = resolve; });
+    apiMock.getVideoWatchHistory.mockReturnValueOnce(first)
+      .mockResolvedValueOnce([{ episodeName: '第2集', progressSeconds: 31 }]);
+    const { container } = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    const manifestParsed = (index: number) => {
+      hlsMock.instances[index].handlers.get('manifest_parsed')?.forEach((handler) => handler());
+    };
+    act(() => manifestParsed(0));
+    fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
+    await act(async () => manifestParsed(1));
+    expect(getVideo(container).currentTime).toBe(31);
+    await act(async () => finishFirst([{ episodeName: '第1集', progressSeconds: 93 }]));
+    expect(getVideo(container).currentTime).toBe(31);
   });
 
   it('persists progress on pagehide using a keepalive beacon', async () => {

@@ -19,8 +19,13 @@ func (m *Manager) scheduleNext() {
 	}
 
 	settings, err := m.db.GetSettings()
+	if err != nil {
+		slog.Error("cannot read scheduler settings", "error", err)
+		m.scheduleRetry(5 * time.Second)
+		return
+	}
 	maxConcurrent := 3
-	if err == nil && settings.MaxConcurrentTasks > 0 {
+	if settings.MaxConcurrentTasks > 0 {
 		maxConcurrent = settings.MaxConcurrentTasks
 	}
 
@@ -31,53 +36,43 @@ func (m *Manager) scheduleNext() {
 		return
 	}
 	slots := maxConcurrent - activeCount
+	now := time.Now()
+	excluded := make(map[string]bool, activeCount+len(m.retryWaitUntil))
+	for id := range m.activeTasks {
+		excluded[id] = true
+	}
+	var earliestCooldown time.Time
+	for id, until := range m.retryWaitUntil {
+		if !now.Before(until) {
+			delete(m.retryWaitUntil, id)
+			continue
+		}
+		excluded[id] = true
+		if earliestCooldown.IsZero() || until.Before(earliestCooldown) {
+			earliestCooldown = until
+		}
+	}
 	m.mu.Unlock()
 
-	tasks, err := m.db.GetPendingTasks(slots + 50)
+	ids, err := m.db.PendingTaskIDs(slots, excluded)
 	if err != nil {
+		slog.Error("cannot read pending tasks", "error", err)
+		m.scheduleRetry(5 * time.Second)
 		return
 	}
-
-	now := time.Now()
-	started := 0
-	var earliestCooldown time.Time
-	for _, t := range tasks {
-		m.mu.Lock()
-		if len(m.activeTasks) >= maxConcurrent {
-			m.mu.Unlock()
-			break
+	for _, id := range ids {
+		if m.GetActiveTaskCount() >= maxConcurrent {
+			return
 		}
-		// If task is waiting in retry backoff cooldown, skip it for now
-		if until, waiting := m.retryWaitUntil[t.ID]; waiting {
-			if now.Before(until) {
-				if earliestCooldown.IsZero() || until.Before(earliestCooldown) {
-					earliestCooldown = until
-				}
-				m.mu.Unlock()
-				continue
-			}
-			delete(m.retryWaitUntil, t.ID)
-		}
-		_, running := m.activeTasks[t.ID]
-		m.mu.Unlock()
-
-		if !running {
-			if err := m.StartTask(t.ID); err != nil {
-				slog.Warn("start task failed", "task_id", t.ID, "error", err)
-			} else {
-				started++
-			}
+		if err := m.StartTask(id); err != nil {
+			slog.Warn("start task failed", "task_id", id, "error", err)
+			m.scheduleRetry(time.Second)
+			return
 		}
 	}
 
-	// If nothing could be started only because candidates were in cooldown, wake up again
-	// at the earliest expiry instead of waiting for an unrelated event.
-	if started == 0 && !earliestCooldown.IsZero() {
-		delay := time.Until(earliestCooldown)
-		if delay < time.Second {
-			delay = time.Second
-		}
-		m.scheduleRetry(delay)
+	if len(ids) < slots && !earliestCooldown.IsZero() {
+		m.scheduleRetry(max(time.Millisecond, time.Until(earliestCooldown)))
 	}
 }
 

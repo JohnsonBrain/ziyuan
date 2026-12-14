@@ -9,7 +9,7 @@ export interface Source {
   categories: string[];
   enabled: boolean;
   latencyMs: number;
-  lastCheckAt: string;
+  lastCheckAt?: string;
 }
 
 export interface AggregatedSource {

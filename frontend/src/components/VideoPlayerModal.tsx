@@ -1163,9 +1163,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       video.playbackRate = playbackRate;
     }
 
+    const historyRequest = new AbortController();
     let hasAppliedTime = false;
     const applySavedTime = async () => {
-      if (hasAppliedTime) return;
+      if (hasAppliedTime || historyRequest.signal.aborted) return;
       hasAppliedTime = true;
       let savedSec = 0;
       if (pendingResumeTimeRef.current > 5) {
@@ -1180,7 +1181,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         // Check cloud watch history for cross-device sync
         try {
-          const cloudHist = await api.getVideoWatchHistory(detail.vodName);
+          const cloudHist = await api.getVideoWatchHistory(detail.vodName, historyRequest.signal);
           const currentEpNum = parseEpisodeNum(currentEp.name);
           let matched = cloudHist.find((h) => h.episodeName.trim() === currentEp.name.trim());
           if (!matched && currentEpNum !== null) {
@@ -1192,11 +1193,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         } catch (_) {}
       }
 
-      if (savedSec > 5 && video) {
+      if (historyRequest.signal.aborted || videoRef.current !== video) return;
+      if (savedSec > 5) {
         video.currentTime = savedSec;
         setResumedTime(savedSec);
         info(`已自动恢复至上次播放进度: ${formatTime(savedSec)}`);
-      } else if (autoSkipIntro && skipIntroSec > 0 && video) {
+      } else if (autoSkipIntro && skipIntroSec > 0) {
         video.currentTime = skipIntroSec;
         info(`已自动跳过片头 (+${skipIntroSec}s): ${formatTime(skipIntroSec)}`);
       }
@@ -1299,6 +1301,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       };
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (hlsRef.current !== hls) return;
         setError(null);
         applySavedTime();
         if (hls.levels && hls.levels.length > 1) {
@@ -1391,6 +1394,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
 
     return () => {
+      historyRequest.abort();
       applySavedTimeRef.current = null;
       try {
         video.pause();
@@ -1424,7 +1428,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     // adding them here would tear down and re-create the HLS session whenever the user nudges
     // the volume. Later changes are handled by their dedicated effects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentEpIdx, currentPlaylistIdx, currentEp?.url, streamReloadKey, videoEpoch]);
+  }, [currentEpIdx, currentPlaylistIdx, currentEp?.url, progressKey, detail.vodName, detail.sourceId, streamReloadKey, videoEpoch]);
 
   useEffect(() => {
     // The <video> element is recreated when videoEpoch changes (see key={videoEpoch}),

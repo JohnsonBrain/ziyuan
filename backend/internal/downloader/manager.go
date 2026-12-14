@@ -68,6 +68,9 @@ func NewManager(db *storage.DB) *Manager {
 		stopCh:           make(chan struct{}),
 	}
 
+	if err := m.recoverDeletions(nil); err != nil {
+		slog.Error("cannot finish interrupted file operations", "error", err)
+	}
 	// Startup recovery: mark interrupted tasks as paused and wake an existing queue.
 	pending := m.recoverInterruptedTasks()
 
@@ -116,28 +119,14 @@ func (m *Manager) SetSpeedLimit(speedMB float64) {
 }
 
 func (m *Manager) recoverInterruptedTasks() bool {
-	tasks, err := m.db.GetAllTasks()
+	pending, err := m.db.RecoverQueue()
 	if err != nil {
 		slog.Error("cannot recover download queue", "error", err)
 		return false
 	}
-	settings, _ := m.db.GetSettings()
-	pending := false
-	for _, t := range tasks {
-		if t.Status == model.StatusPending {
-			pending = true
-		}
-		if t.Status == model.StatusDownloading || t.Status == model.StatusMerging || (t.Status == model.StatusPaused && (t.SourceName == "本地合并" || t.SourceURL == "")) {
-			if t.SourceName == "本地合并" || t.SourceURL == "" {
-				t.Status = model.StatusFailed
-				t.ErrorMsg = "全集合并由于服务中断，请在已完成分集中重新发起合并"
-				t.SpeedBytesSec = 0
-			} else {
-				t.Status = model.StatusPaused
-			}
-			m.saveTask(t)
-			slog.Info("recovered interrupted task", "title", t.Title, "episode", t.Episode, "status", t.Status)
-		}
+	settings, err := m.db.GetSettings()
+	if err != nil || settings.DownloadDir == "" {
+		return pending
 	}
 
 	// Clean up any stale merge temporary folders from interrupted merge jobs

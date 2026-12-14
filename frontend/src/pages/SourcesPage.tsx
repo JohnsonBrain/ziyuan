@@ -293,29 +293,18 @@ export const SourcesPage: React.FC = () => {
     try {
       const results = await api.testSources();
       let availableCount = 0;
-      let timeoutCount = 0;
+      let failedCount = 0;
       let fastCount = 0;
       for (const lat of Object.values(results)) {
         if (lat > 0) {
           availableCount++;
           if (lat < 250) fastCount++;
         } else {
-          timeoutCount++;
+          failedCount++;
         }
       }
-      setSources((prev) =>
-        prev.map((s) => {
-          if (results[s.id] !== undefined) {
-            return {
-              ...s,
-              latencyMs: results[s.id],
-              lastCheckAt: new Date().toISOString(),
-            };
-          }
-          return s;
-        })
-      );
-      success(`全网测速完成！${availableCount} 个源畅通可用 (${fastCount} 个极速响应)，${timeoutCount} 个超时`);
+      await fetchSources();
+      success(`全网测速完成！${availableCount} 个源畅通可用 (${fastCount} 个极速响应)，${failedCount} 个不可用`);
     } catch (err) {
       error(`测速失败: ${err}`);
     } finally {
@@ -323,17 +312,17 @@ export const SourcesPage: React.FC = () => {
     }
   };
 
-  const handlePingSingleSource = async (id: string) => {
+  const handlePingSingleSource = async ({ id, api: endpoint }: Source) => {
     setTestingSingleId(id);
     try {
       const res = await api.testSource(id);
       setSources((prev) =>
         prev.map((s) => {
-          if (s.id === id) {
+          if (s.id === id && s.api === endpoint) {
             return {
               ...s,
               latencyMs: res.latencyMs,
-              totalResources: res.totalResources > 0 ? res.totalResources : s.totalResources,
+              totalResources: res.totalResources,
               lastCheckAt: new Date().toISOString(),
             };
           }
@@ -343,7 +332,7 @@ export const SourcesPage: React.FC = () => {
       if (res.latencyMs > 0) {
         success(`测速完成: 响应延迟 ${res.latencyMs}ms`);
       } else {
-        error('采集站点响应超时或无法连接');
+        error('采集站点无法连接、响应超时或未返回有效的资源列表');
       }
     } catch (err) {
       error(`单站测速失败: ${getErrorMessage(err) || err}`);
@@ -920,7 +909,7 @@ export const SourcesPage: React.FC = () => {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        handlePingSingleSource(source.id);
+                        handlePingSingleSource(source);
                       }}
                       disabled={testingSingleId === source.id}
                       className="p-1 rounded-md text-slate-400 hover:text-amber-300 hover:bg-slate-800 transition cursor-pointer"

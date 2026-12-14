@@ -2,12 +2,28 @@ package storage
 
 import (
 	"strings"
+	"time"
 
 	"ziyuan-backend/internal/model"
 )
 
-// preventing heavy full-table scans during frequent task scheduling.
-func (s *DB) GetPendingTasks(limit int) ([]*model.DownloadTask, error) {
+func (s *DB) RecoverQueue() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE download_tasks SET
+		status = CASE WHEN source_name = '本地合并' OR source_url = '' THEN 'failed' ELSE 'paused' END,
+		error_msg = CASE WHEN source_name = '本地合并' OR source_url = '' THEN '全集合并由于服务中断，请在已完成分集中重新发起合并' ELSE error_msg END,
+		speed_bytes_sec = 0, updated_at = ?
+		WHERE status IN ('downloading', 'merging') OR (status = 'paused' AND (source_name = '本地合并' OR source_url = ''))`, time.Now())
+	if err != nil {
+		return false, err
+	}
+	var pending bool
+	err = s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM download_tasks WHERE status = 'pending')").Scan(&pending)
+	return pending, err
+}
+
+func (s *DB) PendingTaskIDs(limit int, excluded map[string]bool) ([]string, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -15,25 +31,25 @@ func (s *DB) GetPendingTasks(limit int) ([]*model.DownloadTask, error) {
 	defer s.mu.RUnlock()
 
 	rows, err := s.db.Query(`
-		SELECT `+taskQueryCols+` 
-		FROM download_tasks 
-		WHERE status = 'pending' 
-		ORDER BY priority DESC, created_at ASC 
+		SELECT id FROM download_tasks
+		WHERE status = 'pending'
+		ORDER BY priority DESC, created_at ASC
 		LIMIT ?
-	`, limit)
+	`, limit+len(excluded))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	settings := s.getSettingsNoLock()
-	var list []*model.DownloadTask
-	for rows.Next() {
-		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err != nil {
+	var list []string
+	for len(list) < limit && rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		list = append(list, t)
+		if !excluded[id] {
+			list = append(list, id)
+		}
 	}
 	return list, rows.Err()
 }

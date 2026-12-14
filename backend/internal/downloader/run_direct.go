@@ -72,7 +72,6 @@ func (m *Manager) runDirectFileTask(ctx context.Context, at *activeTask) {
 			task.ErrorMsg = fmt.Sprintf("直接下载暂时中断，将在 12 秒后断点续传重试 (%d/3): %v", retryCount+1, err)
 			at.mu.Unlock()
 			slog.Warn("transient error for direct file task; auto-retry in 12s", "task_id", task.ID, "attempt", retryCount+1)
-			time.AfterFunc(12*time.Second, func() { m.TriggerSchedule() })
 			return
 		}
 		delete(m.autoRetryCounts, task.ID)

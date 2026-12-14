@@ -152,10 +152,14 @@ func (h *SourceHandler) TestSource(c *gin.Context) {
 	}
 
 	lat := h.aggregator.TestSourceLatency(ctx, *src)
-	updated, _ := h.db.GetSourceByID(id)
-	total := src.TotalResources
-	if updated != nil && updated.TotalResources > 0 {
-		total = updated.TotalResources
+	updated, err := h.db.GetSourceByID(id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		internalError(c, "读取采集源测速结果", err)
+		return
+	}
+	if lat == 0 || updated == nil || updated.API != src.API {
+		c.JSON(http.StatusConflict, gin.H{"code": 409, "message": "测速结果未生效，请刷新后重试"})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -163,8 +167,8 @@ func (h *SourceHandler) TestSource(c *gin.Context) {
 		"message": "test completed",
 		"data": gin.H{
 			"id":             id,
-			"latencyMs":      lat,
-			"totalResources": total,
+			"latencyMs":      updated.LatencyMs,
+			"totalResources": updated.TotalResources,
 		},
 	})
 }

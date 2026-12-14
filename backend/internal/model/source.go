@@ -14,7 +14,7 @@ type Source struct {
 	Categories     []string  `json:"categories"`
 	Enabled        bool      `json:"enabled"`
 	LatencyMs      int64     `json:"latencyMs"` // -1 means untested or timeout
-	LastCheckAt    time.Time `json:"lastCheckAt"`
+	LastCheckAt    time.Time `json:"lastCheckAt,omitzero"`
 }
 
 // RawSource matches the JSON structure in ziyuanzu-cms-interfaces.json

@@ -54,7 +54,6 @@ func (m *Manager) runM3U8Task(ctx context.Context, at *activeTask) {
 			task.ErrorMsg = fmt.Sprintf("网络暂时中断，将在 12 秒后自动重试 (%d/3): %v", retryCount+1, err)
 			at.mu.Unlock()
 			slog.Warn("transient m3u8 parse error; auto-retry in 12s", "title", task.Title, "episode", task.Episode, "attempt", retryCount+1)
-			time.AfterFunc(12*time.Second, func() { m.TriggerSchedule() })
 			return
 		}
 		delete(m.autoRetryCounts, task.ID)
@@ -117,7 +116,6 @@ func (m *Manager) runM3U8Task(ctx context.Context, at *activeTask) {
 			task.ErrorMsg = fmt.Sprintf("网络分片传输受阻，将在 12 秒后断点续传重试 (%d/3): %v", retryCount+1, err)
 			at.mu.Unlock()
 			slog.Warn("transient segment error; auto-retry in 12s", "title", task.Title, "episode", task.Episode, "attempt", retryCount+1)
-			time.AfterFunc(12*time.Second, func() { m.TriggerSchedule() })
 			return
 		}
 		delete(m.autoRetryCounts, task.ID)

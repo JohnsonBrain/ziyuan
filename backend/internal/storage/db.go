@@ -168,6 +168,11 @@ func (s *DB) createTables() error {
 			created_at DATETIME,
 			updated_at DATETIME
 		);`,
+		`CREATE TABLE IF NOT EXISTS staged_deletions (
+			id TEXT PRIMARY KEY,
+			task_id TEXT NOT NULL,
+			original TEXT NOT NULL UNIQUE
+		);`,
 		`CREATE TABLE IF NOT EXISTS settings (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL

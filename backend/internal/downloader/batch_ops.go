@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ziyuan-backend/internal/model"
+	"ziyuan-backend/internal/storage"
 
 	"github.com/google/uuid"
 )
@@ -61,7 +62,7 @@ func (m *Manager) DeleteTasks(taskIDs []string, deleteFile bool) (int, error) {
 	readyIDs := make([]string, 0, len(taskIDs))
 	seen := make(map[string]bool, len(taskIDs))
 	parentDirs := make(map[string]struct{})
-	var staged []stagedTaskFile
+	var planned []storage.StagedDeletion
 	var failures []error
 	for _, id := range taskIDs {
 		if seen[id] {
@@ -77,12 +78,12 @@ func (m *Manager) DeleteTasks(taskIDs []string, deleteFile bool) (int, error) {
 			failures = append(failures, err)
 			continue
 		}
-		files, err := stageTaskFiles(task, settings.DownloadDir, deleteFile)
+		files, err := planTaskDeletion(task, settings.DownloadDir, deleteFile)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("清理任务 %s 失败: %w", id, err))
 			continue
 		}
-		staged = append(staged, files...)
+		planned = append(planned, files...)
 		readyIDs = append(readyIDs, id)
 
 		if task.AutoMergeBatchID != "" {
@@ -92,16 +93,21 @@ func (m *Manager) DeleteTasks(taskIDs []string, deleteFile bool) (int, error) {
 		}
 	}
 
-	affected, err := m.db.BatchDeleteTasks(readyIDs)
-	if err != nil {
-		return 0, errors.Join(errors.Join(failures...), err, restoreTaskFiles(staged))
+	if err := m.db.RecordDeletions(planned); err != nil {
+		return 0, errors.Join(errors.Join(failures...), err)
 	}
-	for _, file := range staged {
-		if err := os.Remove(file.temporary); err != nil {
-			failures = append(failures, err)
-		} else {
-			parentDirs[filepath.Dir(file.original)] = struct{}{}
+	for _, file := range planned {
+		if err := os.Rename(file.Original, stagedPath(file)); err != nil {
+			return 0, errors.Join(errors.Join(failures...), err, m.recoverDeletions(planned))
 		}
+		parentDirs[filepath.Dir(file.Original)] = struct{}{}
+	}
+	affected, err := m.db.BatchDeleteTasks(readyIDs)
+	if len(planned) > 0 {
+		err = errors.Join(err, m.recoverDeletions(planned))
+	}
+	if err != nil {
+		return int(affected), errors.Join(errors.Join(failures...), err)
 	}
 
 	if deleteFile && len(parentDirs) > 0 {
@@ -129,26 +135,59 @@ func (m *Manager) DeleteTasks(taskIDs []string, deleteFile bool) (int, error) {
 	return int(affected), errors.Join(failures...)
 }
 
-type stagedTaskFile struct {
-	original  string
-	temporary string
+func stagedPath(file storage.StagedDeletion) string {
+	return filepath.Join(filepath.Dir(file.Original), ".deleting-"+file.ID+".part")
 }
 
-func restoreTaskFiles(files []stagedTaskFile) error {
+func (m *Manager) recoverDeletions(batch []storage.StagedDeletion) error {
+	files, err := m.db.PendingDeletions()
+	if err != nil {
+		return err
+	}
+	selected := make(map[string]bool, len(batch))
+	for _, file := range batch {
+		selected[file.ID] = true
+	}
+	var resolved []string
 	var failures []error
 	for _, file := range files {
-		if _, err := os.Lstat(file.original); !os.IsNotExist(err) {
-			failures = append(failures, fmt.Errorf("无法恢复原路径，文件保留在 %s", file.temporary))
+		if batch != nil && !selected[file.ID] {
 			continue
 		}
-		if err := os.Rename(file.temporary, file.original); err != nil {
+		if err := resolveDeletion(file); err != nil {
 			failures = append(failures, err)
+			continue
 		}
+		resolved = append(resolved, file.ID)
 	}
-	return errors.Join(failures...)
+	return errors.Join(errors.Join(failures...), m.db.ForgetDeletions(resolved))
 }
 
-func stageTaskFiles(task *model.DownloadTask, root string, deleteFile bool) ([]stagedTaskFile, error) {
+func resolveDeletion(file storage.StagedDeletion) error {
+	if uuid.Validate(file.ID) != nil || !filepath.IsAbs(file.Original) {
+		return fmt.Errorf("无效的文件暂存记录 %q", file.ID)
+	}
+	temporary := stagedPath(file)
+	info, err := os.Lstat(temporary)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("暂存路径不是普通文件: %s", temporary)
+	}
+	if _, err := os.Lstat(file.Original); !os.IsNotExist(err) {
+		return fmt.Errorf("无法恢复原路径，文件保留在 %s", temporary)
+	}
+	if file.Deleted {
+		return os.Remove(temporary)
+	}
+	return os.Rename(temporary, file.Original)
+}
+
+func planTaskDeletion(task *model.DownloadTask, root string, deleteFile bool) ([]storage.StagedDeletion, error) {
 	if task.TempDir != "" {
 		if err := os.RemoveAll(task.TempDir); err != nil {
 			return nil, err
@@ -169,7 +208,11 @@ func stageTaskFiles(task *model.DownloadTask, root string, deleteFile bool) ([]s
 	if target == "" {
 		return nil, nil
 	}
-	var staged []stagedTaskFile
+	target, err := filepath.Abs(target)
+	if err != nil {
+		return nil, err
+	}
+	var staged []storage.StagedDeletion
 	for _, path := range []string{target + ".part", target} {
 		info, err := os.Lstat(path)
 		if os.IsNotExist(err) {
@@ -179,13 +222,9 @@ func stageTaskFiles(task *model.DownloadTask, root string, deleteFile bool) ([]s
 			err = fmt.Errorf("路径不是普通文件: %s", path)
 		}
 		if err != nil {
-			return nil, errors.Join(err, restoreTaskFiles(staged))
+			return nil, err
 		}
-		temporary := filepath.Join(filepath.Dir(path), ".deleting-"+uuid.NewString()+".part")
-		if err := os.Rename(path, temporary); err != nil {
-			return nil, errors.Join(err, restoreTaskFiles(staged))
-		}
-		staged = append(staged, stagedTaskFile{original: path, temporary: temporary})
+		staged = append(staged, storage.StagedDeletion{ID: uuid.NewString(), TaskID: task.ID, Original: path})
 	}
 	return staged, nil
 }

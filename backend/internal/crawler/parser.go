@@ -208,7 +208,7 @@ type xmlList struct {
 	Page        int        `xml:"page,attr"`
 	PageCount   int        `xml:"pagecount,attr"`
 	PageSize    int        `xml:"pagesize,attr"`
-	RecordCount int        `xml:"recordcount,attr"`
+	RecordCount *int       `xml:"recordcount,attr"`
 	Videos      []xmlVideo `xml:"video"`
 }
 

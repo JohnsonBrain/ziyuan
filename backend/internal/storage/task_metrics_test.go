@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -93,6 +95,28 @@ func TestWorkerCannotOverwritePriorityOrRestoreDeletedTask(t *testing.T) {
 	}
 }
 
+func TestSourceLatencyDiscardsOlderProbe(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "sources.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := model.Source{ID: "existing", API: "https://example.org", TotalResources: 12}
+	if err := db.AddSource(source); err != nil {
+		t.Fatal(err)
+	}
+	newer := time.Now()
+	if err := db.UpdateSourceLatency(source, newer, 145, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateSourceLatency(source, newer.Add(-time.Second), -1, nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("obsolete update: %v", err)
+	}
+	if saved, err := db.GetSourceByID(source.ID); err != nil || saved.LatencyMs != 145 || saved.TotalResources != 12 {
+		t.Fatalf("unexpected saved source: %+v %v", saved, err)
+	}
+}
+
 func TestSourceImportRollbackAndLatency(t *testing.T) {
 	db, err := InitDB(filepath.Join(t.TempDir(), "sources.db"), "")
 	if err != nil {
@@ -103,7 +127,7 @@ func TestSourceImportRollbackAndLatency(t *testing.T) {
 	if err := db.AddSource(source); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateSourceLatency(source.ID, 145); err != nil {
+	if err := db.UpdateSourceLatency(source, time.Now(), 145, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.db.Exec(`CREATE TRIGGER fail_import BEFORE INSERT ON sources

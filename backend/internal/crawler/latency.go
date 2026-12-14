@@ -3,7 +3,10 @@ package crawler
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,20 +21,36 @@ import (
 
 // TestSourceLatency pings a source and measures round-trip time in milliseconds
 func (a *Aggregator) TestSourceLatency(ctx context.Context, src model.Source) int64 {
-	recordFailure := func() {
-		if ctx.Err() == context.Canceled {
-			return
-		}
-		a.recordSourceFailure(src.ID)
-		if err := a.db.UpdateSourceLatency(src.ID, -1, src.TotalResources); err != nil {
-			slog.Warn("failed to record source latency failure", "source_id", src.ID, "error", err)
-		}
+	if ctx.Err() != nil {
+		return 0
 	}
+	start := time.Now()
+	total, valid := a.checkSourceList(ctx, src.API)
+	if ctx.Err() != nil {
+		return 0
+	}
+	latency := int64(-1)
+	if valid {
+		latency = max(1, time.Since(start).Milliseconds())
+	}
+	if err := a.db.UpdateSourceLatency(src, start, latency, total); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			slog.Warn("failed to record source latency", "source_id", src.ID, "error", err)
+		}
+		return 0
+	}
+	if valid {
+		a.recordSourceSuccess(src.ID)
+	} else {
+		a.recordSourceFailure(src.ID)
+	}
+	return latency
+}
 
-	reqURL, err := url.Parse(src.API)
+func (a *Aggregator) checkSourceList(ctx context.Context, endpoint string) (*int, bool) {
+	reqURL, err := url.Parse(endpoint)
 	if err != nil {
-		recordFailure()
-		return -1
+		return nil, false
 	}
 
 	q := reqURL.Query()
@@ -41,50 +60,65 @@ func (a *Aggregator) TestSourceLatency(ctx context.Context, src model.Source) in
 
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL.String(), nil)
 	if err != nil {
-		recordFailure()
-		return -1
+		return nil, false
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 
-	start := time.Now()
 	resp, err := a.client.Do(req)
 	if err != nil {
-		recordFailure()
-		return -1
+		return nil, false
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		recordFailure()
-		return -1
+		return nil, false
 	}
 
-	latency := time.Since(start).Milliseconds()
-
-	// Lightweight parsing of total resources from MacCMS list response
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
-
-	var pingResp struct {
-		Total any `json:"total"`
+	const maxBody = 128 * 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
+		return nil, false
 	}
-	totalResources := 0
-	if err := json.Unmarshal(body, &pingResp); err == nil && pingResp.Total != nil {
-		switch v := pingResp.Total.(type) {
-		case float64:
-			totalResources = int(v)
-		case string:
-			totalResources, _ = strconv.Atoi(strings.TrimSpace(v))
+	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	if bytes.HasPrefix(body, []byte("<")) {
+		var feed struct {
+			XMLName xml.Name
+			List    *xmlList   `xml:"list"`
+			Videos  []xmlVideo `xml:"video"`
 		}
+		if xml.Unmarshal(body, &feed) != nil || (feed.XMLName.Local != "rss" && feed.XMLName.Local != "root") {
+			return nil, false
+		}
+		if feed.List == nil {
+			return nil, feed.XMLName.Local == "root" && len(feed.Videos) > 0
+		}
+		count := feed.List.RecordCount
+		if count != nil && *count < 0 || len(feed.List.Videos) == 0 && (count == nil || *count != 0) {
+			return nil, false
+		}
+		return count, true
 	}
 
-	a.recordSourceSuccess(src.ID)
-	if err := a.db.UpdateSourceLatency(src.ID, latency, totalResources); err != nil {
-		slog.Warn("failed to record source latency", "source_id", src.ID, "error", err)
+	var result struct {
+		Code  json.Number `json:"code"`
+		Total json.Number `json:"total"`
+		List  []struct {
+			ID   any    `json:"vod_id"`
+			Name string `json:"vod_name"`
+		} `json:"list"`
 	}
-	return latency
+	if json.Unmarshal(body, &result) != nil || result.List == nil ||
+		(result.Code != "" && result.Code != "1" && result.Code != "200") {
+		return nil, false
+	}
+	if len(result.List) > 0 && result.List[0].ID == nil && strings.TrimSpace(result.List[0].Name) == "" {
+		return nil, false
+	}
+	if total, err := strconv.Atoi(result.Total.String()); err == nil && total >= 0 {
+		return &total, true
+	}
+	return nil, true
 }
 
 // TestAllSources runs latency tests on sources concurrently
@@ -112,6 +146,9 @@ func (a *Aggregator) TestAllSources(ctx context.Context) map[string]int64 {
 			}
 
 			lat := a.TestSourceLatency(ctx, s)
+			if lat == 0 {
+				return
+			}
 			mu.Lock()
 			results[s.ID] = lat
 			mu.Unlock()

@@ -3,6 +3,7 @@ package downloader
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -56,6 +57,53 @@ func TestStartupDispatchesPersistedPendingTask(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("persisted task did not complete after startup")
+}
+
+func TestQueueSkipsLongCooldownPrefixAndWakesForRetry(t *testing.T) {
+	t.Setenv("ALLOW_PRIVATE_NETWORKS", "true")
+	requests := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- request.URL.Path
+		_, _ = writer.Write([]byte("media"))
+	}))
+	defer server.Close()
+	manager, db := newAuditManager(t)
+	defer manager.Shutdown()
+	settings, err := db.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.MaxConcurrentTasks = 2
+	settings.DownloadDir = t.TempDir()
+	if err := db.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	var tasks []*model.DownloadTask
+	for index := range 61 {
+		id := fmt.Sprintf("episode-%02d.mp4", index)
+		tasks = append(tasks, &model.DownloadTask{ID: id, Status: model.StatusPending, Priority: 61 - index,
+			SourceURL: server.URL + "/" + id, FilePath: filepath.Join(settings.DownloadDir, id)})
+	}
+	if err := db.BatchSaveTasks(tasks); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	for _, task := range tasks[:60] {
+		manager.retryWaitUntil[task.ID] = time.Now().Add(time.Hour)
+	}
+	manager.retryWaitUntil[tasks[0].ID] = time.Now().Add(500 * time.Millisecond)
+	manager.mu.Unlock()
+	manager.TriggerSchedule()
+	for _, want := range []string{"/episode-60.mp4", "/episode-00.mp4"} {
+		select {
+		case got := <-requests:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("never started %s", want)
+		}
+	}
 }
 
 func TestConcurrentCreationReservesPathsAcrossBatches(t *testing.T) {
@@ -178,6 +226,78 @@ func TestDeleteRollbackRestoresMediaAndPartialFile(t *testing.T) {
 		if data, err := os.ReadFile(path); err != nil || string(data) != payload {
 			t.Fatalf("file %q was not restored: %v", path, err)
 		}
+	}
+}
+
+func TestInterruptedDeletionRecoversAfterReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart.db")
+	db, err := storage.InitDB(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	files := make(map[string]storage.StagedDeletion)
+	for _, id := range []string{"before-rename", "rollback", "committed", "conflict"} {
+		saveAuditTask(t, db, id, model.StatusCompleted)
+		task, err := db.GetTaskByID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(task.FilePath, []byte(id), 0600); err != nil {
+			t.Fatal(err)
+		}
+		planned, err := planTaskDeletion(task, "", true)
+		if err != nil || len(planned) != 1 {
+			t.Fatalf("planned %v: %v", planned, err)
+		}
+		if err := db.RecordDeletions(planned); err != nil {
+			t.Fatal(err)
+		}
+		files[id] = planned[0]
+		if id != "before-rename" {
+			if err := os.Rename(task.FilePath, stagedPath(planned[0])); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := db.DeleteTask("committed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(files["conflict"].Original, []byte("new file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := storage.InitDB(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	manager := NewManager(reopened)
+	defer manager.Shutdown()
+	for _, id := range []string{"before-rename", "rollback", "conflict"} {
+		want := id
+		if id == "conflict" {
+			want = "new file"
+		}
+		if data, err := os.ReadFile(files[id].Original); err != nil || string(data) != want {
+			t.Fatalf("%s: %q %v", id, data, err)
+		}
+	}
+	if data, err := os.ReadFile(stagedPath(files["conflict"])); err != nil || string(data) != "conflict" {
+		t.Fatalf("lost conflicting file: %q %v", data, err)
+	}
+	for _, filename := range []string{files["committed"].Original, stagedPath(files["committed"]), stagedPath(files["rollback"])} {
+		if _, err := os.Stat(filename); !os.IsNotExist(err) {
+			t.Fatalf("unexpected file %s: %v", filename, err)
+		}
+	}
+	if left, err := reopened.PendingDeletions(); err != nil || len(left) != 1 || left[0].TaskID != "conflict" {
+		t.Fatalf("unresolved operations: %+v %v", left, err)
+	}
+	if count, err := manager.DeleteTasks([]string{"rollback"}, true); err != nil || count != 1 {
+		t.Fatalf("unrelated conflict affected a new deletion: %d %v", count, err)
 	}
 }
 
