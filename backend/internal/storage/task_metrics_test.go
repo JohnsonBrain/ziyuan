@@ -62,6 +62,120 @@ func TestBatchUpdateTaskMetricsDoesNotChangeStatus(t *testing.T) {
 	}
 }
 
+func TestWorkerCannotOverwritePriorityOrRestoreDeletedTask(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "state.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task := &model.DownloadTask{ID: "active", Status: model.StatusDownloading}
+	if err := db.SaveTask(task); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetTaskPriority(task.ID, 30); err != nil {
+		t.Fatal(err)
+	}
+	task.Status = model.StatusCompleted
+	if err := db.SaveTaskState(task); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := db.GetTaskByID(task.ID); err != nil || saved.Priority != 30 || saved.Status != task.Status {
+		t.Fatalf("unexpected task %+v, %v", saved, err)
+	}
+	if err := db.DeleteTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveTaskState(task); err != nil {
+		t.Fatal(err)
+	}
+	if remaining, err := db.GetAllTasks(); err != nil || len(remaining) != 0 {
+		t.Fatalf("unexpected tasks %+v, %v", remaining, err)
+	}
+}
+
+func TestSourceImportRollbackAndLatency(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "sources.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := model.Source{ID: "existing", Name: "original", API: "https://example.org"}
+	if err := db.AddSource(source); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateSourceLatency(source.ID, 145); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`CREATE TRIGGER fail_import BEFORE INSERT ON sources
+		WHEN NEW.id = 'bad' BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	source.Name = "changed"
+	items := []SourceImport{{Source: source}, {Source: model.Source{ID: "bad"}}}
+	if err := db.ImportSources(items); err == nil {
+		t.Fatal("expected import to fail")
+	}
+	if saved, err := db.GetSourceByID(source.ID); err != nil || saved.Name != "original" {
+		t.Fatalf("partial import: %+v, %v", saved, err)
+	}
+	if err := db.ImportSources(items[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := db.GetSourceByID(source.ID); err != nil || saved.Name != "changed" || saved.Enabled || saved.LatencyMs != 145 || saved.LastCheckAt.IsZero() {
+		t.Fatalf("unexpected imported source: %+v, %v", saved, err)
+	}
+}
+
+func TestAdminStatsAndBatchRollback(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "stats.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, status := range []model.TaskStatus{model.StatusCompleted, model.StatusDownloading, model.StatusMerging, model.StatusFailed} {
+		if err := db.SaveTask(&model.DownloadTask{ID: string(status), Status: status, TotalBytes: 234}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.db.Exec(`CREATE TRIGGER keep_failed BEFORE DELETE ON download_tasks
+		WHEN OLD.status = 'failed' BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.BatchDeleteTasks([]string{"completed", "failed"}); err == nil || count != 0 {
+		t.Fatalf("unexpected batch result %d, %v", count, err)
+	}
+	stats, err := db.GetAdminStats()
+	if err != nil || stats.TotalTasks != 4 || stats.ActiveTasks != 2 || stats.CompletedTasks != 1 || stats.TotalStorageBytes != 234 {
+		t.Fatalf("bad stats after rollback: %+v, %v", stats, err)
+	}
+	if _, err := db.db.Exec("DROP TABLE sources"); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := db.GetAdminStats(); err == nil || stats != nil {
+		t.Fatal("returned partial statistics despite query failure")
+	}
+}
+
+func TestWatchHistoryUpdateReturnsStoredID(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "history.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	original := model.WatchHistory{UserID: "viewer", VideoTitle: "show", EpisodeName: "first"}
+	update := original
+	update.ProgressSeconds = 20
+	if err := db.SaveWatchHistory(&original); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveWatchHistory(&update); err != nil || update.ID != original.ID {
+		t.Fatalf("updated ID = %q, want %q, err = %v", update.ID, original.ID, err)
+	}
+	if ok, err := db.DeleteWatchHistory(update.UserID, update.ID); err != nil || !ok {
+		t.Fatalf("delete after update failed: %v", err)
+	}
+}
+
 func TestGetTasksFilteredWithKeyword(t *testing.T) {
 	db, err := InitDB(filepath.Join(t.TempDir(), "filtered_test.db"), "")
 	if err != nil {

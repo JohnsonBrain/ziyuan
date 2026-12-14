@@ -2,6 +2,7 @@
 **/.idea
 **/node_modules
 frontend/dist
+frontend/.dist-build-*
 backend/data
 backend/downloads
 data

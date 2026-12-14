@@ -95,9 +95,9 @@ CREATE TABLE IF NOT EXISTS users (
 ### 2.1 采集源管理 API
 
 - **`GET /api/sources`**
-  - 获取采集源列表，Query 参数 `enabled_only=true` 可仅筛选已启用的源。
+  - 获取采集源列表，Query 参数 `only_enabled=true` 可仅筛选已启用的源。
 - **`PUT /api/sources/:id/toggle`**
-  - 单个切换采集源启用/停用状态。
+  - 单个切换采集源启用/停用状态，请求体必须包含布尔字段 `enabled`。
 - **`PUT /api/sources/batch-toggle`**
   - 批量切换采集源启用/停用状态：`{ "ids": ["id1", "id2"], "enabled": true }`。
 - **`POST /api/sources/test`**
@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS users (
   - Query 参数：
     - `wd`: 搜索关键词（必填）
     - `page`: 分页页码（默认 1）
-    - `source_ids`: 可选，以逗号分隔，为空则自动并发请求所有已启用的高速源
+    - `sources` 可选，多个源 ID 以逗号分隔。为空时按延迟与可用性选择最多 60 个已启用的源。
   - 返回数据：
     ```json
     {
@@ -182,15 +182,16 @@ CREATE TABLE IF NOT EXISTS users (
 ### 2.3 下载引擎管理 API
 
 - **`POST /api/download/tasks`**
+  - 单次最多 150 集。多次请求自动合并时传 `autoMerge: true` 和同一个 `autoMergeBatchId`，前面的请求传 `moreEpisodes: true`，最后一次传 `false`。末批和前面分集的合并关联在同一事务提交。
   - 请求体：
     ```json
     {
       "title": "三体",
+      "sourceName": "360资源站",
       "episodes": [
         {
           "name": "第01集",
-          "url": "https://vod.example.com/ep1/index.m3u8",
-          "source_name": "360资源站"
+          "url": "https://vod.example.com/ep1/index.m3u8"
         }
       ]
     }

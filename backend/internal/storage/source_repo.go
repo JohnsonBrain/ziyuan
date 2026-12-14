@@ -10,13 +10,17 @@ import (
 	"ziyuan-backend/internal/model"
 )
 
-// Sources operations
+func (s *DB) SourceRevision() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sourceRevision
+}
 
 func (s *DB) GetAllSources(onlyEnabled bool) ([]model.Source, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	query := "SELECT id, name, api_url, api_type, speed, uptime, total_resources, categories, enabled, latency_ms, last_check_at FROM sources"
+	query := "SELECT " + sourceColumns + " FROM sources"
 	if onlyEnabled {
 		query += " WHERE enabled = 1"
 	}
@@ -49,7 +53,7 @@ func (s *DB) GetAllSources(onlyEnabled bool) ([]model.Source, error) {
 			&lastCheck,
 		)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		src.Enabled = enabledInt == 1
 		if lastCheck.Valid {
@@ -60,8 +64,11 @@ func (s *DB) GetAllSources(onlyEnabled bool) ([]model.Source, error) {
 		}
 		list = append(list, src)
 	}
-	return list, nil
+	return list, rows.Err()
 }
+
+const sourceColumns = `id, name, api_url, COALESCE(api_type,'json'), COALESCE(speed,''), COALESCE(uptime,''),
+	COALESCE(total_resources,0), categories, COALESCE(enabled,0), COALESCE(latency_ms,-1), last_check_at`
 
 func (s *DB) GetSourceByID(id string) (*model.Source, error) {
 	s.mu.RLock()
@@ -72,8 +79,7 @@ func (s *DB) GetSourceByID(id string) (*model.Source, error) {
 	var enabledInt int
 	var lastCheck sql.NullTime
 
-	err := s.db.QueryRow(`SELECT id, name, api_url, api_type, speed, uptime, total_resources, categories, enabled, latency_ms, last_check_at 
-		FROM sources WHERE id = ?`, id).Scan(
+	err := s.db.QueryRow("SELECT "+sourceColumns+" FROM sources WHERE id = ?", id).Scan(
 		&src.ID,
 		&src.Name,
 		&src.API,
@@ -103,46 +109,34 @@ func (s *DB) ToggleSource(id string, enabled bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	val := 0
-	if enabled {
-		val = 1
-	}
-	_, err := s.db.Exec("UPDATE sources SET enabled = ? WHERE id = ?", val, id)
-	return err
+	return s.changeSource("UPDATE sources SET enabled = ? WHERE id = ?", enabled, id)
 }
 
-func (s *DB) BatchToggleSources(ids []string, enabled bool) error {
+func (s *DB) changeSource(query string, args ...any) error {
+	result, err := s.db.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return sql.ErrNoRows
+	}
+	s.sourceRevision++
+	return nil
+}
+
+func (s *DB) BatchToggleSources(ids []string, enabled bool) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(ids) == 0 {
-		return nil
+	affected, err := s.execBatchIDs("UPDATE sources SET enabled = ?2 WHERE id = ?1", ids, enabled)
+	if affected > 0 {
+		s.sourceRevision++
 	}
-
-	val := 0
-	if enabled {
-		val = 1
-	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	stmt, err := tx.Prepare("UPDATE sources SET enabled = ? WHERE id = ?")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for _, id := range ids {
-		if _, err := stmt.Exec(val, id); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return affected, err
 }
 
 func (s *DB) UpdateSourceLatency(id string, latencyMs int64, totalResources ...int) error {
@@ -174,54 +168,75 @@ func (s *DB) AddSource(src model.Source) error {
 		src.LatencyMs = -1
 	}
 
-	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO sources (id, name, api_url, api_type, speed, uptime, total_resources, categories, enabled, latency_ms)
+	return s.changeSource(`
+		INSERT INTO sources (id, name, api_url, api_type, speed, uptime, total_resources, categories, enabled, latency_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO NOTHING
 	`, src.ID, src.Name, src.API, src.APIType, src.Speed, src.Uptime, src.TotalResources, string(catBytes), enabledInt, src.LatencyMs)
-	return err
+}
+
+type SourceImport struct {
+	Source  model.Source
+	Enabled *bool
+}
+
+func (s *DB) ImportSources(items []SourceImport) error {
+	if len(items) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`
+		INSERT INTO sources (id, name, api_url, api_type, speed, uptime, total_resources, categories, enabled, latency_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), COALESCE(NULLIF(?, 0), -1))
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name, api_url = excluded.api_url, api_type = excluded.api_type,
+			speed = excluded.speed, uptime = excluded.uptime, total_resources = excluded.total_resources,
+			categories = excluded.categories, enabled = COALESCE(?9, sources.enabled),
+			latency_ms = CASE WHEN ?10 = 0 AND sources.api_url = excluded.api_url THEN sources.latency_ms ELSE excluded.latency_ms END,
+			last_check_at = CASE WHEN sources.api_url = excluded.api_url THEN sources.last_check_at END`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, item := range items {
+		src := item.Source
+		categories, err := json.Marshal(src.Categories)
+		if err != nil {
+			return err
+		}
+		if _, err := stmt.Exec(src.ID, src.Name, src.API, src.APIType, src.Speed, src.Uptime, src.TotalResources, string(categories), item.Enabled, src.LatencyMs); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.sourceRevision++
+	return nil
 }
 
 func (s *DB) DeleteSource(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	_, err := s.db.Exec("DELETE FROM sources WHERE id = ?", id)
-	return err
+	return s.changeSource("DELETE FROM sources WHERE id = ?", id)
 }
 
 func (s *DB) BatchDeleteSources(ids []string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(ids) == 0 {
-		return 0, nil
+	affected, err := s.execBatchIDs("DELETE FROM sources WHERE id = ?", ids)
+	if affected > 0 {
+		s.sourceRevision++
 	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	stmt, err := tx.Prepare("DELETE FROM sources WHERE id = ?")
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-
-	var affected int64
-	for _, id := range ids {
-		res, err := stmt.Exec(id)
-		if err == nil {
-			n, _ := res.RowsAffected()
-			affected += n
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return affected, nil
+	return affected, err
 }
 
 func (s *DB) BatchDisableOfflineSources() (int64, error) {
@@ -232,5 +247,9 @@ func (s *DB) BatchDisableOfflineSources() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if affected > 0 {
+		s.sourceRevision++
+	}
+	return affected, err
 }

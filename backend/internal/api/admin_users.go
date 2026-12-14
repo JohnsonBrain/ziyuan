@@ -236,7 +236,10 @@ func (h *AdminHandler) DeleteUser(c *gin.Context) {
 
 	// 1. Terminate and cleanup any active download tasks belonging to this user
 	if h.manager != nil {
-		_ = h.manager.CleanupUserTasks(targetID, false)
+		if err := h.manager.CleanupUserTasks(targetID, false); err != nil {
+			internalError(c, "清理用户下载任务", err)
+			return
+		}
 	}
 
 	// 2. Delete user account from database

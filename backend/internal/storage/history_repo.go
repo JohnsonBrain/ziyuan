@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"database/sql"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -20,7 +19,12 @@ func (s *DB) SaveWatchHistory(item *model.WatchHistory) error {
 	}
 	item.UpdatedAt = now
 
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRow(`
 		INSERT INTO watch_history (id, user_id, video_title, episode_name, source_name, progress_seconds, duration_seconds, poster, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, video_title, episode_name) DO UPDATE SET
@@ -28,15 +32,16 @@ func (s *DB) SaveWatchHistory(item *model.WatchHistory) error {
 			progress_seconds = excluded.progress_seconds,
 			duration_seconds = excluded.duration_seconds,
 			poster = CASE WHEN excluded.poster != '' THEN excluded.poster ELSE watch_history.poster END,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at
+		RETURNING id`,
 		item.ID, item.UserID, item.VideoTitle, item.EpisodeName, item.SourceName, item.ProgressSeconds, item.DurationSeconds, item.Poster, item.UpdatedAt,
-	)
+	).Scan(&item.ID)
 	if err != nil {
 		return err
 	}
 
 	// LRU Eviction: Keep at most 150 history records per user to prevent unbounded table growth
-	_, _ = s.db.Exec(`
+	_, err = tx.Exec(`
 		DELETE FROM watch_history 
 		WHERE user_id = ? AND id NOT IN (
 			SELECT id FROM watch_history 
@@ -45,7 +50,10 @@ func (s *DB) SaveWatchHistory(item *model.WatchHistory) error {
 			LIMIT 150
 		)`, item.UserID, item.UserID)
 
-	return nil
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetWatchHistory retrieves latest watch history records for a user, deduplicating episodes of the same video title.
@@ -81,7 +89,7 @@ func (s *DB) GetWatchHistory(userID string, limit int) ([]*model.WatchHistory, e
 		}
 		list = append(list, &h)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 // GetVideoWatchHistory retrieves watch history for a specific video
@@ -107,7 +115,7 @@ func (s *DB) GetVideoWatchHistory(userID, videoTitle string) ([]*model.WatchHist
 		}
 		list = append(list, &h)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 // DeleteWatchHistory removes watch history for a drama by its record ID. It reports
@@ -118,14 +126,8 @@ func (s *DB) DeleteWatchHistory(userID, id string) (bool, error) {
 	defer s.mu.Unlock()
 
 	// Find the video_title associated with this entry so all episode history for this drama is removed together
-	var videoTitle string
-	var res sql.Result
-	err := s.db.QueryRow("SELECT video_title FROM watch_history WHERE user_id = ? AND id = ?", userID, id).Scan(&videoTitle)
-	if err == nil && videoTitle != "" {
-		res, err = s.db.Exec("DELETE FROM watch_history WHERE user_id = ? AND video_title = ?", userID, videoTitle)
-	} else {
-		res, err = s.db.Exec("DELETE FROM watch_history WHERE user_id = ? AND id = ?", userID, id)
-	}
+	res, err := s.db.Exec(`DELETE FROM watch_history WHERE user_id = ? AND video_title =
+		(SELECT video_title FROM watch_history WHERE user_id = ? AND id = ?)`, userID, userID, id)
 	if err != nil {
 		return false, err
 	}

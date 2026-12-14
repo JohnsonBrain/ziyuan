@@ -2,6 +2,8 @@ package crawler
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -19,8 +21,10 @@ func (a *Aggregator) SearchSourcesStream(
 	sourceIDs []string,
 	onBatch func(event StreamBatchEvent),
 ) ([]model.AggregatedVideo, error) {
-	cacheKey := fmt.Sprintf("%s_%d_%s", strings.TrimSpace(keyword), page, strings.Join(sourceIDs, ","))
+	return a.searchStream(ctx, keyword, page, sourceIDs, a.searchKey(keyword, page, sourceIDs), onBatch)
+}
 
+func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int, sourceIDs []string, cacheKey string, onBatch func(StreamBatchEvent)) ([]model.AggregatedVideo, error) {
 	// Check cache
 	a.mu.RLock()
 	if entry, found := a.cache[cacheKey]; found && time.Now().Before(entry.expires) {
@@ -43,6 +47,9 @@ func (a *Aggregator) SearchSourcesStream(
 	if len(sourceIDs) > 0 {
 		for _, id := range sourceIDs {
 			src, err := a.db.GetSourceByID(id)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
 			if err == nil && src.Enabled {
 				targetSources = append(targetSources, *src)
 			}
@@ -99,6 +106,7 @@ func (a *Aggregator) SearchSourcesStream(
 	type searchResult struct {
 		source model.Source
 		items  []model.CMSVodItem
+		ok     bool
 	}
 
 	totalSources := len(targetSources)
@@ -150,7 +158,7 @@ func (a *Aggregator) SearchSourcesStream(
 				return
 			}
 			a.recordSourceSuccess(s.ID)
-			resultChan <- searchResult{source: s, items: items}
+			resultChan <- searchResult{source: s, items: items, ok: true}
 		}(src)
 	}
 
@@ -162,9 +170,13 @@ func (a *Aggregator) SearchSourcesStream(
 	groupMap := make(map[string]*model.AggregatedVideo)
 	var order []string
 	var finishedCount int
+	var successes int
 
 	for res := range resultChan {
 		finishedCount++
+		if res.ok {
+			successes++
+		}
 		var batchVideos []model.AggregatedVideo
 
 		for _, item := range res.items {
@@ -226,7 +238,12 @@ func (a *Aggregator) SearchSourcesStream(
 		return results, nil
 	}
 
-	// Cache populated result for 5 minutes with capacity bounding
+	if successes == 0 {
+		return nil, fmt.Errorf("所有采集源请求失败，请稍后重试")
+	}
+	if len(results) == 0 && successes < totalSources {
+		return results, nil
+	}
 	a.setCache(cacheKey, results)
 
 	return results, nil

@@ -13,7 +13,11 @@ import (
 )
 
 func (h *SettingsHandler) SystemInfo(c *gin.Context) {
-	settings, _ := h.db.GetSettings()
+	settings, err := h.db.GetSettings()
+	if err != nil {
+		internalError(c, "读取系统配置", err)
+		return
+	}
 	ffmpegPath := downloader.ResolveFFmpegPath(settings.FFmpegPath)
 	if ffmpegPath == "" {
 		ffmpegPath = "ffmpeg"
@@ -63,7 +67,12 @@ func (h *SettingsHandler) CleanTemp(c *gin.Context) {
 	var req struct {
 		CleanAll bool `json:"cleanAll"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "清理参数无效"})
+			return
+		}
+	}
 
 	cleaned, freedBytes, freedFormat, err := h.mgr.CleanTempDirs(req.CleanAll)
 	if err != nil {

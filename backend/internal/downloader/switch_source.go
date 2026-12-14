@@ -10,8 +10,6 @@ import (
 	"ziyuan-backend/internal/model"
 )
 
-// preserving the task ID, file paths, and crucially the AutoMergeBatchID so full-series auto merge
-// does not lose this episode.
 func (m *Manager) SwitchTaskSource(taskID string, newSourceName string, newSourceURL string) (*model.DownloadTask, error) {
 	m.controlMu.Lock()
 	defer m.controlMu.Unlock()
@@ -21,26 +19,14 @@ func (m *Manager) SwitchTaskSource(taskID string, newSourceName string, newSourc
 		return nil, fmt.Errorf("采集源名称与播放地址不能为空")
 	}
 
-	task, err := m.db.GetTaskByID(taskID)
-	if err != nil || task == nil {
-		return nil, fmt.Errorf("找不到下载任务: %s", taskID)
-	}
-	if task.SourceName == "本地合并" || task.SourceURL == "" {
-		return nil, fmt.Errorf("全集合并任务不支持换源重试")
-	}
-
-	// Stop the old writer before changing its source or cleaning up its files.
-	if err := m.stopTaskWorker(taskID); err != nil {
-		return nil, err
-	}
-	task, err = m.db.GetTaskByID(taskID)
+	settings, err := m.db.GetSettings()
 	if err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	delete(m.autoRetryCounts, taskID)
-	delete(m.retryWaitUntil, taskID)
-	m.mu.Unlock()
+	task, err := m.stopForRestart(taskID)
+	if err != nil {
+		return nil, err
+	}
 
 	// 2. Clean up temporary directory and partial file from previous source to prevent segment mixing
 	if task.TempDir != "" {
@@ -48,7 +34,6 @@ func (m *Manager) SwitchTaskSource(taskID string, newSourceName string, newSourc
 			return nil, err
 		}
 	}
-	settings, _ := m.db.GetSettings()
 	if settings.DownloadDir != "" {
 		standardTemp := filepath.Join(settings.DownloadDir, ".temp", taskID)
 		if err := os.RemoveAll(standardTemp); err != nil {
@@ -109,5 +94,3 @@ func (m *Manager) SwitchTaskSource(taskID string, newSourceName string, newSourc
 	m.TriggerSchedule()
 	return task, nil
 }
-
-// DeleteTask cancels and deletes a task, and thoroughly cleans up all temporary segments

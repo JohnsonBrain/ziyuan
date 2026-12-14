@@ -145,9 +145,18 @@ func (h *DownloadHandler) CreateTasks(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "所选分集没有包含有效的 http/https 播放地址"})
 		return
 	}
+	req.AutoMergeBatchID = strings.TrimSpace(req.AutoMergeBatchID)
+	if req.MoreEpisodes && (!req.AutoMerge || req.AutoMergeBatchID == "") {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "分批合并需要指定合并批次"})
+		return
+	}
+	if req.AutoMerge && len(validEpisodes) != len(req.Episodes) {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "部分分集的播放地址无效，无法自动合并"})
+		return
+	}
 	req.Episodes = validEpisodes
 
-	createdTasks, err := h.manager.CreateTasksBatchWithBatchID(req.Title, req.SourceName, currentUser.ID, currentUser.Username, req.Episodes, req.AutoMerge, req.AutoMergeBatchID)
+	createdTasks, err := h.manager.CreateTasksBatchWithBatchID(req.Title, req.SourceName, currentUser.ID, currentUser.Username, req.Episodes, req.AutoMerge, req.AutoMergeBatchID, req.MoreEpisodes)
 	if err != nil {
 		internalError(c, "创建下载任务", err)
 		return
@@ -195,7 +204,11 @@ func (h *DownloadHandler) GetTasks(c *gin.Context) {
 		if tasks == nil {
 			tasks = []*model.DownloadTask{}
 		}
-		counts, _ := h.db.GetTaskCounts(targetUserID)
+		counts, err := h.db.GetTaskCounts(targetUserID)
+		if err != nil {
+			internalError(c, "获取任务统计", err)
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"code":    200,
 			"message": "success",

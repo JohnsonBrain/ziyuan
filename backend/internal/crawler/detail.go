@@ -18,7 +18,7 @@ import (
 // 2. Stale (10m~40m): Returns cached detail immediately for sub-millisecond response, while triggering a background revalidation.
 // 3. Expired / Miss: Performs synchronous singleflight fetch.
 func (a *Aggregator) GetVideoDetail(ctx context.Context, sourceID string, vodID any) (*model.VideoDetail, error) {
-	cacheKey := fmt.Sprintf("detail_%s_%v", sourceID, vodID)
+	cacheKey := fmt.Sprintf("detail:%d:%q:%v", a.db.SourceRevision(), sourceID, vodID)
 	now := time.Now()
 
 	a.mu.RLock()
@@ -87,6 +87,9 @@ func (a *Aggregator) doGetVideoDetail(ctx context.Context, sourceID string, vodI
 	if err != nil {
 		return nil, fmt.Errorf("source not found: %w", err)
 	}
+	if !src.Enabled {
+		return nil, fmt.Errorf("采集源已停用")
+	}
 
 	reqURL, err := url.Parse(src.API)
 	if err != nil {
@@ -109,6 +112,9 @@ func (a *Aggregator) doGetVideoDetail(ctx context.Context, sourceID string, vodI
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("http status %d", resp.StatusCode)
+	}
 
 	// Limit response size to 8MB to protect against OOM memory spikes from rogue CMS endpoints
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))

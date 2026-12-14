@@ -103,6 +103,16 @@ func (s *DB) saveTask(task *model.DownloadTask, updateBatch bool) error {
 	}
 	task.UpdatedAt = now
 
+	if !updateBatch {
+		_, err := s.db.Exec(`UPDATE download_tasks SET
+			file_path = ?, relative_path = COALESCE(NULLIF(?, ''), relative_path), temp_dir = ?, status = ?,
+			total_segments = ?, downloaded_segments = ?, total_bytes = ?, speed_bytes_sec = ?,
+			progress = ?, error_msg = ?, updated_at = ? WHERE id = ?`,
+			task.FilePath, task.RelativePath, task.TempDir, task.Status, task.TotalSegments,
+			task.DownloadedSegments, task.TotalBytes, task.SpeedBytesSec, task.Progress, task.ErrorMsg, now, task.ID)
+		return err
+	}
+
 	_, err := s.db.Exec(`
 		INSERT INTO download_tasks 
 		(id, user_id, username, title, episode, source_name, source_url, file_path, relative_path, temp_dir, status, priority, total_segments, downloaded_segments, total_bytes, speed_bytes_sec, progress, error_msg, auto_merge_batch_id, created_at, updated_at)
@@ -125,11 +135,11 @@ func (s *DB) saveTask(task *model.DownloadTask, updateBatch bool) error {
 			speed_bytes_sec = excluded.speed_bytes_sec,
 			progress = excluded.progress,
 			error_msg = excluded.error_msg,
-			auto_merge_batch_id = CASE WHEN ? AND excluded.auto_merge_batch_id != '' THEN excluded.auto_merge_batch_id ELSE download_tasks.auto_merge_batch_id END,
+			auto_merge_batch_id = CASE WHEN excluded.auto_merge_batch_id != '' THEN excluded.auto_merge_batch_id ELSE download_tasks.auto_merge_batch_id END,
 			updated_at = excluded.updated_at
 	`, task.ID, task.UserID, task.Username, task.Title, task.Episode, task.SourceName, task.SourceURL, task.FilePath, task.RelativePath, task.TempDir,
 		task.Status, task.Priority, task.TotalSegments, task.DownloadedSegments, task.TotalBytes, task.SpeedBytesSec,
-		task.Progress, task.ErrorMsg, task.AutoMergeBatchID, task.CreatedAt, task.UpdatedAt, updateBatch)
+		task.Progress, task.ErrorMsg, task.AutoMergeBatchID, task.CreatedAt, task.UpdatedAt)
 	return err
 }
 
@@ -312,6 +322,10 @@ func (s *DB) BatchDeleteTasks(ids []string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.execBatchIDs("DELETE FROM download_tasks WHERE id = ?", ids)
+}
+
+func (s *DB) execBatchIDs(query string, ids []string, extra ...any) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
@@ -322,19 +336,30 @@ func (s *DB) BatchDeleteTasks(ids []string) (int64, error) {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare("DELETE FROM download_tasks WHERE id = ?")
+	stmt, err := tx.Prepare(query)
 	if err != nil {
 		return 0, err
 	}
 	defer stmt.Close()
 
 	var affected int64
+	seen := make(map[string]bool, len(ids))
+	args := append([]any{nil}, extra...)
 	for _, id := range ids {
-		res, err := stmt.Exec(id)
-		if err == nil {
-			n, _ := res.RowsAffected()
-			affected += n
+		if seen[id] {
+			continue
 		}
+		seen[id] = true
+		args[0] = id
+		res, err := stmt.Exec(args...)
+		if err != nil {
+			return 0, err
+		}
+		count, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		affected += count
 	}
 
 	if err := tx.Commit(); err != nil {

@@ -40,6 +40,7 @@ type BatchCreateTaskReq struct {
 	Episodes         []model.Episode `json:"episodes"`
 	AutoMerge        bool            `json:"autoMerge"`
 	AutoMergeBatchID string          `json:"autoMergeBatchId,omitempty"`
+	MoreEpisodes     bool            `json:"moreEpisodes,omitempty"`
 }
 
 func (h *DownloadHandler) StreamEvents(c *gin.Context) {

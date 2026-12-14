@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ziyuan-backend/internal/model"
+	"ziyuan-backend/internal/storage"
 
 	"github.com/google/uuid"
 )
@@ -29,11 +30,11 @@ func (m *Manager) CreateTask(title, episode, sourceName, sourceURL, userID, user
 // CreateTasksBatch creates and queues multiple download tasks in an atomic SQLite transaction
 func (m *Manager) CreateTasksBatch(title, sourceName, userID, username string, episodes []model.Episode, autoMerge ...bool) ([]*model.DownloadTask, error) {
 	shouldMerge := len(autoMerge) > 0 && autoMerge[0]
-	return m.CreateTasksBatchWithBatchID(title, sourceName, userID, username, episodes, shouldMerge, "")
+	return m.CreateTasksBatchWithBatchID(title, sourceName, userID, username, episodes, shouldMerge, "", false)
 }
 
 // CreateTasksBatchWithBatchID creates and queues download tasks with optional shared AutoMergeBatchID
-func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, username string, episodes []model.Episode, autoMerge bool, customBatchID string) ([]*model.DownloadTask, error) {
+func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, username string, episodes []model.Episode, autoMerge bool, customBatchID string, moreEpisodes bool) ([]*model.DownloadTask, error) {
 	if len(episodes) == 0 {
 		return nil, nil
 	}
@@ -79,6 +80,12 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 			batchID = customBatchID
 		} else {
 			batchID = "amb_" + uuid.New().String()[:12]
+		}
+		if strings.HasPrefix(batchID, storage.PendingBatchPrefix) {
+			return nil, fmt.Errorf("无效的合并批次号")
+		}
+		if moreEpisodes {
+			batchID = storage.PendingBatchPrefix + batchID
 		}
 	}
 
@@ -154,7 +161,7 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		newTasks = append(newTasks, t)
 	}
 
-	if err := m.db.SaveDownloadBatch(newTasks, reusedIDs, batchID); err != nil {
+	if err := m.db.SaveDownloadBatch(newTasks, reusedIDs, batchID, userID, title); err != nil {
 		return nil, err
 	}
 	if len(reusedIDs) > 0 {

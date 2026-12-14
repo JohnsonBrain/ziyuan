@@ -198,7 +198,7 @@ func TestVideoDetail_StaleWhileRevalidate(t *testing.T) {
 
 	agg := NewAggregator(db)
 
-	cacheKey := "detail_src1_100"
+	cacheKey := `detail:0:"src1":100`
 	cachedDetail := &model.VideoDetail{
 		VodID:   100,
 		VodName: "繁花",
@@ -313,6 +313,47 @@ func TestSearchSourcesStream(t *testing.T) {
 		t.Errorf("expected batch source '流式采集源', got %s", streamBatches[0].SourceName)
 	}
 	t.Log("Successfully verified SearchSourcesStream progressive event dispatch")
+}
+
+func TestSearchTracksSourceChangesAndRecovery(t *testing.T) {
+	db, err := storage.InitDB(filepath.Join(t.TempDir(), "sources.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := model.Source{ID: "one", Name: "one", API: "https://example.com", Enabled: true}
+	if err := db.AddSource(source); err != nil {
+		t.Fatal(err)
+	}
+	agg := NewAggregator(db)
+	status := http.StatusServiceUnavailable
+	agg.client.Transport = mockRoundTripper(func(req *http.Request) (*http.Response, error) {
+		body := `{"code":1,"list":[{"vod_name":"example","vod_id":1}]}`
+		return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+	})
+	ctx := context.Background()
+	if _, err := agg.SearchSources(ctx, "example", 1, nil); err == nil {
+		t.Fatal("reported upstream failure as an empty result")
+	}
+	if _, err := agg.GetVideoDetail(ctx, "one", 1); err == nil {
+		t.Fatal("accepted detail from an error response")
+	}
+	status = http.StatusOK
+	if results, err := agg.SearchSources(ctx, "example", 1, nil); err != nil || len(results) != 1 {
+		t.Fatalf("recovery failed: %v, %v", results, err)
+	}
+	if _, err := agg.GetVideoDetail(ctx, "one", 1); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.BatchToggleSources([]string{"one", "missing", "one"}, false); err != nil || count != 1 {
+		t.Fatalf("disabled %d sources, err = %v", count, err)
+	}
+	if results, err := agg.SearchSourcesStream(ctx, "example", 1, nil, nil); err != nil || len(results) != 0 {
+		t.Fatalf("disabled source in stream: %v, %v", results, err)
+	}
+	if _, err := agg.GetVideoDetail(ctx, "one", 1); err == nil {
+		t.Fatal("returned cached detail for disabled source")
+	}
 }
 
 func TestSingleFlight_PanicRecovery(t *testing.T) {

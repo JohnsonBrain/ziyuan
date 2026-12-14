@@ -42,6 +42,45 @@ describe('API session responses', () => {
     expect(window.fetch).toBe(fetchMock);
   });
 
+  it('reports a truncated search stream so the page can fall back', async () => {
+    const { api } = await import('./api');
+    fetchMock.mockResolvedValueOnce(new Response('event: batch\ndata: {"items":[]}\n\n'));
+    await expect(api.searchVideosStream('show', { onBatch: vi.fn() })).rejects.toThrow('提前中断');
+  });
+
+  it('accepts CRLF and split UTF-8 characters across stream chunks', async () => {
+    const { api } = await import('./api');
+    const onBatch = vi.fn();
+    const onDone = vi.fn();
+    const bytes = new TextEncoder().encode('event: batch\r\ndata: {"source":"测试"}\r\n\r\nevent: done\r\ndata: {"total":1}');
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    })));
+    await api.searchVideosStream('show', { onBatch, onDone });
+    expect(onBatch).toHaveBeenCalledWith({ source: '测试' });
+    expect(onDone).toHaveBeenCalledWith({ total: 1 });
+  });
+
+  it('only releases a multi-request merge after submitting the last episode', async () => {
+    const { api } = await import('./api');
+    const episodes = Array.from({ length: 151 }, (_, index) => ({
+      name: String(index), url: `https://example.org/${index}.mp4`,
+    }));
+    fetchMock.mockImplementation(async () => Response.json({ code: 200, data: [{ id: 'task' }] }));
+    const tasks = await api.createDownloadTasks('show', 'source', episodes, true);
+    const [first, last] = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(first.episodes).toHaveLength(150);
+    expect(first.moreEpisodes).toBe(true);
+    expect(last.episodes).toEqual(episodes.slice(150));
+    expect(last.moreEpisodes).toBe(false);
+    expect(last.autoMergeBatchId).toBeTruthy();
+    expect(first.autoMergeBatchId).toBe(last.autoMergeBatchId);
+    expect(tasks[0].autoMergeBatchId).toBe(last.autoMergeBatchId);
+  });
+
   it('accepts a refreshed token from the current authenticated request', async () => {
     const { api } = await import('./api');
     const authChanged = vi.fn();

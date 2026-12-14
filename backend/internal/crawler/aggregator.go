@@ -68,7 +68,7 @@ func NewAggregator(db *storage.DB) *Aggregator {
 
 // SearchSources searches multiple sources concurrently with in-memory caching and singleflight deduplication
 func (a *Aggregator) SearchSources(ctx context.Context, keyword string, page int, sourceIDs []string) ([]model.AggregatedVideo, error) {
-	cacheKey := fmt.Sprintf("%s_%d_%s", strings.TrimSpace(keyword), page, strings.Join(sourceIDs, ","))
+	cacheKey := a.searchKey(keyword, page, sourceIDs)
 
 	a.mu.RLock()
 	if entry, found := a.cache[cacheKey]; found && time.Now().Before(entry.expires) {
@@ -83,7 +83,7 @@ func (a *Aggregator) SearchSources(ctx context.Context, keyword string, page int
 	resChan := a.sf.DoChan(cacheKey, func() (any, error) {
 		fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 6800*time.Millisecond)
 		defer fetchCancel()
-		return a.doSearchSources(fetchCtx, keyword, page, sourceIDs, cacheKey)
+		return a.searchStream(fetchCtx, keyword, page, sourceIDs, cacheKey, nil)
 	})
 
 	select {
@@ -97,8 +97,8 @@ func (a *Aggregator) SearchSources(ctx context.Context, keyword string, page int
 	}
 }
 
-func (a *Aggregator) doSearchSources(fetchCtx context.Context, keyword string, page int, sourceIDs []string, cacheKey string) ([]model.AggregatedVideo, error) {
-	return a.SearchSourcesStream(fetchCtx, keyword, page, sourceIDs, nil)
+func (a *Aggregator) searchKey(keyword string, page int, sourceIDs []string) string {
+	return fmt.Sprintf("search:%d:%q:%d:%q", a.db.SourceRevision(), strings.TrimSpace(keyword), page, sourceIDs)
 }
 
 func mergeVodItemIntoAggregated(groupMap map[string]*model.AggregatedVideo, order *[]string, src model.Source, item model.CMSVodItem) *model.AggregatedVideo {

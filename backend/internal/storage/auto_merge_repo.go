@@ -2,6 +2,7 @@ package storage
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -30,11 +31,12 @@ func (s *DB) GetTasksByAutoMergeBatchID(batchID string) ([]*model.DownloadTask, 
 	var list []*model.DownloadTask
 	for rows.Next() {
 		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err == nil {
-			list = append(list, t)
+		if err != nil {
+			return nil, err
 		}
+		list = append(list, t)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 // ClearAutoMergeBatchID clears the batch ID to prevent duplicate automatic merges
@@ -63,7 +65,7 @@ func (s *DB) RestoreAutoMergeBatchID(batchID string, taskIDs []string) error {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare("UPDATE download_tasks SET auto_merge_batch_id = ? WHERE id = ?")
+	stmt, err := tx.Prepare("UPDATE download_tasks SET auto_merge_batch_id = ? WHERE id = ? AND COALESCE(auto_merge_batch_id, '') = ''")
 	if err != nil {
 		return err
 	}
@@ -83,7 +85,7 @@ func (s *DB) RestoreAutoMergeBatchID(batchID string, taskIDs []string) error {
 // When userID is non-empty the batch is scoped to that owner, so a batch id leaked by
 // one user cannot be claimed by another.
 func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, claimed bool, err error) {
-	if batchID == "" {
+	if batchID == "" || strings.HasPrefix(batchID, PendingBatchPrefix) {
 		return nil, false, nil
 	}
 	s.mu.Lock()
@@ -154,7 +156,7 @@ func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, clai
 	}
 	affected, err := res.RowsAffected()
 	if err != nil || affected == 0 {
-		return nil, false, nil
+		return nil, false, err
 	}
 
 	if err := tx.Commit(); err != nil {

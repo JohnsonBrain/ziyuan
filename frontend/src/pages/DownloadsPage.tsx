@@ -4,8 +4,7 @@ import React,
   { useEffect,
   useState,
   useMemo,
-  useRef,
-  useCallback } from 'react';
+  useRef } from 'react';
 import {
   Download,
   Pause,
@@ -45,7 +44,6 @@ import { api } from '../services/api';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { SeriesAccordionCard, GroupedSeries } from '../components/SeriesAccordionCard';
-import { processAutoMergeBatches } from '../utils/autoMerge';
 import { compareEpisodeNames } from '../utils/episode';
 import { computeTaskCounts, filterTasks, sameTaskCounts, sortTasks } from '../utils/taskFilters';
 import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
@@ -281,20 +279,6 @@ export const DownloadsPage: React.FC = () => {
     } catch (_) {}
   };
 
-  const triggerAutoMergeCheck = useCallback(async () => {
-    try {
-      const all = await api.getDownloadTasks();
-      if (all && all.length > 0) {
-        processAutoMergeBatches(
-          all,
-          (t) => success(`剧集「${t}」分集已全部下载完成，已自动触发无缝合并`),
-          (err) => error(`自动合并失败: ${err}`),
-          user?.id
-        );
-      }
-    } catch (_) {}
-  }, [user?.id, success, error]);
-
   const fetchTasks = async (
     overrideTab = filterTab,
     page = currentPage,
@@ -305,7 +289,7 @@ export const DownloadsPage: React.FC = () => {
     // flight at once. Without a sequence number a slow, older response used to land last
     // and replace the list of the tab the user had already moved to.
     const seq = ++fetchSeqRef.current;
-    if (!user && !localStorage.getItem('zy_auth_token')) {
+    if (!user) {
       setTasks([]);
       setLoading(false);
       return;
@@ -332,7 +316,7 @@ export const DownloadsPage: React.FC = () => {
         setTasks(pagedData.tasks || []);
         tasksRef.current = pagedData.tasks || [];
         setTotalServerTasks(pagedData.total ?? null);
-        if (pagedData.counts && !searchQuery.trim()) {
+        if (pagedData.counts) {
           setTaskCounts(pagedData.counts);
         } else if (pagedData.total !== undefined && pagedData.total !== null && !searchQuery.trim()) {
           setTaskCounts((prev) => ({
@@ -382,12 +366,6 @@ export const DownloadsPage: React.FC = () => {
     fetchTasksRef.current(filterTab, currentPage, pageSize, debouncedSearchText);
   }, [filterTab, currentPage, pageSize, debouncedSearchText]);
 
-  // Run the client-side auto-merge queue once per session instead of on every list
-  // refresh, which used to cost an extra full task fetch on each tab/search/page change.
-  useEffect(() => {
-    triggerAutoMergeCheck();
-  }, [triggerAutoMergeCheck]);
-
   useEffect(() => {
     let cancelled = false;
     let lastLoadedAt = 0;
@@ -427,18 +405,7 @@ export const DownloadsPage: React.FC = () => {
   }, [user?.id]);
 
   useEffect(() => {
-    // Background fetch to populate tab summary badges on initial mount
-    api.getDownloadTasks().then((all) => {
-      if (all) {
-        setTaskCounts(computeTaskCounts(all));
-      }
-    }).catch(() => {});
-
-    const handleAuthChanged = () => {
-      setCurrentPage(1);
-      fetchTasksRef.current(filterTabRef.current, 1, pageSizeRef.current, debouncedSearchTextRef.current);
-    };
-    window.addEventListener('zy_auth_changed', handleAuthChanged);
+    if (!user?.id) return;
 
     // High-performance event batching: buffer high-frequency SSE progress updates
     // to avoid React state thrashing when dozens of tasks download simultaneously
@@ -467,7 +434,9 @@ export const DownloadsPage: React.FC = () => {
       if (isServerPagedNow) {
         // Server-paged views cannot be patched in place: a row may belong on another page
         // and the server-side totals change with every transition, so reload the page.
-        scheduleRefreshUnknownTasks();
+        if (Array.from(eventsBatch.values()).some(event => event.status !== 'downloading')) {
+          scheduleRefreshUnknownTasks();
+        }
         return;
       }
 
@@ -560,6 +529,7 @@ export const DownloadsPage: React.FC = () => {
     };
 
     const unsubscribe = api.subscribeDownloadEvents((event: DownloadEvent) => {
+      if (event.userId && event.userId !== user.id) return;
       pendingEvents.set(event.taskId, event);
 
       // Critical transitions (completed / failed / paused) flush immediately for instant responsiveness
@@ -569,9 +539,6 @@ export const DownloadsPage: React.FC = () => {
         event.status === 'paused' ||
         event.status === 'merging'
       ) {
-        if (event.status === 'completed') {
-          triggerAutoMergeCheck();
-        }
         if (rafId) cancelAnimationFrame(rafId);
         flushPendingEvents();
         return;
@@ -587,13 +554,12 @@ export const DownloadsPage: React.FC = () => {
     });
 
     return () => {
-      window.removeEventListener('zy_auth_changed', handleAuthChanged);
       unsubscribe();
       if (refreshUnknownTimer) clearTimeout(refreshUnknownTimer);
       if (throttleTimer) clearTimeout(throttleTimer);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [user?.id, triggerAutoMergeCheck]);
+  }, [user?.id]);
 
   // After an SSE reconnect, re-fetch the current view to recover any terminal events
   // (completed/failed/merging) that were lost while the connection was down.
@@ -836,11 +802,11 @@ export const DownloadsPage: React.FC = () => {
           : `已清理 ${res.affected} 个任务记录（本地视频文件完好保留）`
       );
       setSelectedTaskIds((prev) => removeMany(prev, ids));
-      setDeletingTasks(null);
-      fetchTasks();
     } catch (err) {
       error(`删除失败: ${getErrorMessage(err) || err}`);
     } finally {
+      setDeletingTasks(null);
+      void fetchTasks();
       setDeleteOperating(false);
     }
   };

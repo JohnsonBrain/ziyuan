@@ -148,7 +148,11 @@ func (h *AdminHandler) GetSystemHealth(c *gin.Context) {
 	items = append(items, dbItem)
 
 	// 2. Storage Directory & Disk Diagnostic
-	settings, _ := h.db.GetSettings()
+	settings, err := h.db.GetSettings()
+	if err != nil {
+		internalError(c, "读取系统配置", err)
+		return
+	}
 	downloadDir := strings.TrimSpace(settings.DownloadDir)
 	if downloadDir == "" {
 		downloadDir = "./downloads"
@@ -239,7 +243,11 @@ func (h *AdminHandler) GetSystemHealth(c *gin.Context) {
 	items = append(items, ffmpegItem)
 
 	// 4. Source Health Diagnostic
-	sources, _ := h.db.GetAllSources(false)
+	sources, err := h.db.GetAllSources(false)
+	if err != nil {
+		internalError(c, "读取采集源状态", err)
+		return
+	}
 	totalSources := len(sources)
 	enabledSources := 0
 	aliveSources := 0

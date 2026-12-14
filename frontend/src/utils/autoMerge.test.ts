@@ -107,6 +107,15 @@ describe('autoMerge batch registry', () => {
 });
 
 describe('processAutoMergeBatches', () => {
+  it('retains episodes added to the same batch during a merge', async () => {
+    registerAutoMergeBatch('Show', ['a', 'b']);
+    mergeEpisodes.mockImplementationOnce(async () => {
+      registerAutoMergeBatch('Show', ['b', 'c']);
+    });
+    await processAutoMergeBatches([makeTask({ id: 'a' }), makeTask({ id: 'b' })]);
+    expect(getAutoMergeBatches()[0].taskIds).toEqual(['a', 'b', 'c']);
+  });
+
   it('triggers a merge once every task is completed, then clears the batch', async () => {
     registerAutoMergeBatch('Show', ['a', 'b']);
     mergeEpisodes.mockResolvedValue({});

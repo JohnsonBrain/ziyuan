@@ -168,53 +168,51 @@ export const api = {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let finished = false;
 
     const parseBlock = (block: string) => {
-      if (!block.trim()) return;
+      if (finished || !block.trim()) return;
       let eventType = 'message';
-      let eventData = '';
+      const lines: string[] = [];
 
-      for (const line of block.split('\n')) {
+      for (const line of block.split(/\r?\n/)) {
         if (line.startsWith('event:')) {
           eventType = line.slice(6).trim();
         } else if (line.startsWith('data:')) {
-          eventData = line.slice(5).trim();
+          lines.push(line.slice(5).trimStart());
         }
       }
 
-      if (eventType === 'batch' && eventData) {
-        try {
-          const parsed = JSON.parse(eventData);
-          options.onBatch(parsed);
-        } catch (_) {}
-      } else if (eventType === 'done' && eventData) {
-        try {
-          const parsed = JSON.parse(eventData);
-          if (options.onDone) options.onDone(parsed);
-        } catch (_) {}
-      } else if (eventType === 'error' && eventData) {
-        try {
-          const parsed = JSON.parse(eventData);
-          if (options.onError) options.onError(new Error(parsed.error || 'Search error'));
-        } catch (_) {}
+      if (!lines.length || !['batch', 'done', 'error'].includes(eventType)) return;
+      const parsed = JSON.parse(lines.join('\n'));
+      if (eventType === 'batch') {
+        options.onBatch(parsed);
+      } else if (eventType === 'done') {
+        finished = true;
+        options.onDone?.(parsed);
+      } else {
+        finished = true;
+        const failure = new Error(parsed.error || '搜索失败');
+        if (!options.onError) throw failure;
+        options.onError(failure);
       }
     };
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() || '';
-
-      for (const block of blocks) {
-        parseBlock(block);
+    try {
+      while (!finished) {
+        const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || '';
+        for (const block of blocks) parseBlock(block);
+        if (done) {
+          parseBlock(buffer);
+          if (!finished) throw new Error('搜索连接提前中断');
+        }
       }
-    }
-
-    if (buffer.trim()) {
-      parseBlock(buffer);
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
   },
 
@@ -231,52 +229,33 @@ export const api = {
   },
 
   async createDownloadTasks(title: string, sourceName: string, episodes: Episode[], autoMerge?: boolean): Promise<DownloadTask[]> {
-    // When episode count exceeds backend single-batch limit (150),
-    // automatically chunk requests in batches of 150 to prevent HTTP 400 errors.
-    // When autoMerge is true, propagate a shared autoMergeBatchId across all chunks.
-    if (episodes.length > 150) {
-      const chunkSize = 150;
-      const allResults: DownloadTask[] = [];
-      const sharedBatchId = autoMerge && episodes.length >= 2 
-        ? `amb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}` 
-        : undefined;
-
-      for (let i = 0; i < episodes.length; i += chunkSize) {
-        const chunk = episodes.slice(i, i + chunkSize);
-        const res = await authFetch(`${BASE_URL}/download/tasks`, {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({
-            title,
-            sourceName,
-            episodes: chunk,
-            autoMerge: Boolean(autoMerge),
-            autoMergeBatchId: sharedBatchId,
-          }),
-        });
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok || json.code !== 200) {
-          checkAuthError(res, json);
-          throw new Error(json.message || `创建下载任务失败 (${res.status})`);
-        }
-        if (Array.isArray(json.data)) {
-          allResults.push(...json.data);
-        }
+    const chunkSize = 150;
+    if (!episodes.length) throw new Error('请至少选择一个分集');
+    const sharedBatchId = autoMerge && episodes.length > chunkSize
+      ? `amb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+      : undefined;
+    const allResults: DownloadTask[] = [];
+    const owner = localStorage.getItem('zy_auth_user');
+    for (let offset = 0; offset < episodes.length; offset += chunkSize) {
+      if (offset && localStorage.getItem('zy_auth_user') !== owner) {
+        throw new Error('账号已切换，已停止提交后续分集');
       }
-      return allResults;
+      const tasks = await request<DownloadTask[]>('/download/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          title, sourceName, episodes: episodes.slice(offset, offset + chunkSize),
+          autoMerge: Boolean(autoMerge),
+          autoMergeBatchId: sharedBatchId,
+          moreEpisodes: sharedBatchId ? offset + chunkSize < episodes.length : undefined,
+        }),
+      }, '创建下载任务失败');
+      if (!Array.isArray(tasks) || !tasks.length) throw new Error('未收到已创建的任务');
+      allResults.push(...tasks);
     }
-
-    const res = await authFetch(`${BASE_URL}/download/tasks`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ title, sourceName, episodes, autoMerge: Boolean(autoMerge) }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.code !== 200) {
-      checkAuthError(res, json);
-      throw new Error(json.message || `创建下载任务失败 (${res.status})`);
+    if (sharedBatchId) {
+      for (const task of allResults) task.autoMergeBatchId = sharedBatchId;
     }
-    return json.data || [];
+    return allResults;
   },
 
   async getDownloadTasks(userId?: string): Promise<DownloadTask[]> {

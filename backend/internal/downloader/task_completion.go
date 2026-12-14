@@ -25,12 +25,6 @@ func (m *Manager) finishDownloadTask(at *activeTask) {
 		m.TriggerSchedule()
 	}()
 
-	m.mu.RLock()
-	_, deleted := m.deletedTasks[id]
-	m.mu.RUnlock()
-	if deleted {
-		return
-	}
 	at.mu.Lock()
 	snapshot := *at.task
 	at.mu.Unlock()

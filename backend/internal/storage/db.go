@@ -20,6 +20,7 @@ type DB struct {
 	db             *sql.DB
 	dbPath         string
 	mu             sync.RWMutex
+	sourceRevision uint64
 	cachedSettings *model.Settings
 	settingsMu     sync.RWMutex
 	closeChan      chan struct{}

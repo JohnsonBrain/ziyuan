@@ -394,7 +394,10 @@ func TestBatchDeleteTasks(t *testing.T) {
 	}
 
 	// Execute batch delete with file removal
-	deletedCount := mgr.BatchDelete([]string{"task_del_1", "task_del_2"}, true)
+	deletedCount, err := mgr.DeleteTasks([]string{"task_del_1", "task_del_2"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if deletedCount != 2 {
 		t.Fatalf("expected 2 tasks deleted, got %d", deletedCount)
 	}

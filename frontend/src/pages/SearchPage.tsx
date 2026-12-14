@@ -47,6 +47,7 @@ const BatchDownloadModal = React.lazy(() =>
 
 interface SearchPageProps {
   onGoToDownloads: () => void;
+  downloadTasks?: DownloadTask[];
 }
 
 import { HOT_KEYWORDS, matchHistorySuggestions, matchHotKeywordSuggestions } from '../utils/searchSuggestions';
@@ -87,7 +88,7 @@ const loadSearchCache = (): SearchCacheState => {
   };
 };
 
-export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
+export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloadTasks }) => {
   const { user, openLoginModal } = useAuth();
   const { success, error, info } = useToast();
 
@@ -285,32 +286,34 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
   // Cloud Watch History state
   const [watchHistoryList, setWatchHistoryList] = useState<WatchHistory[]>([]);
   const [watchHistoryLoading, setWatchHistoryLoading] = useState(false);
+  const historyRequest = useRef(0);
 
   const fetchWatchHistory = useCallback(async () => {
+    const request = ++historyRequest.current;
     if (!user?.id) {
       setWatchHistoryList([]);
+      setWatchHistoryLoading(false);
       return;
     }
     setWatchHistoryLoading(true);
     try {
       const list = await api.getWatchHistory(100);
-      setWatchHistoryList(list || []);
+      if (request === historyRequest.current) setWatchHistoryList(list || []);
     } catch (err) {
       console.warn('Failed to load watch history:', err);
     } finally {
-      setWatchHistoryLoading(false);
+      if (request === historyRequest.current) setWatchHistoryLoading(false);
     }
   }, [user?.id]);
 
   useEffect(() => {
-    if (user?.id) {
-      fetchWatchHistory();
-      api.getDownloadTasks().then(tasks => setExistingTasks(tasks || [])).catch(() => {});
-    } else {
-      setWatchHistoryList([]);
-      setExistingTasks([]);
-    }
-  }, [user?.id, fetchWatchHistory]);
+    setWatchHistoryList([]);
+    void fetchWatchHistory();
+  }, [fetchWatchHistory]);
+
+  useEffect(() => {
+    setExistingTasks(downloadTasks ?? []);
+  }, [downloadTasks, user?.id]);
 
   const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
@@ -319,6 +322,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     e.stopPropagation();
     try {
       await api.deleteWatchHistory(id);
+      if (userRef.current?.id !== user?.id) return;
+      historyRequest.current++;
+      setWatchHistoryLoading(false);
       const targetItem = watchHistoryList.find((item) => item.id === id);
       const targetTitle = targetItem ? targetItem.videoTitle.trim().toLowerCase() : '';
       setWatchHistoryList((prev) =>
@@ -338,6 +344,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     setClearingHistory(true);
     try {
       await api.clearWatchHistory();
+      if (userRef.current?.id !== user?.id) return;
+      historyRequest.current++;
+      setWatchHistoryLoading(false);
       setWatchHistoryList([]);
       setShowClearHistoryConfirm(false);
       success('已清空全部观看历史记录');
@@ -794,11 +803,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
     setDetailLoading(true);
     setActiveVideo(cleanVideo);
     try {
+      const owner = userRef.current?.id;
       const [detail, tasks] = await Promise.all([
         fetchVideoDetailWithFallback(cleanVideo, specificSource),
-        api.getDownloadTasks().catch(() => [] as DownloadTask[]),
+        owner ? api.getDownloadTasks().catch(() => undefined) : undefined,
       ]);
-      setExistingTasks(tasks || []);
+      if (owner && owner === userRef.current?.id && tasks) setExistingTasks(tasks);
       setDownloadDetail(detail);
     } catch (err) {
       error(`加载下载资源失败: ${getErrorMessage(err) || err}`);
@@ -837,6 +847,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       throw new Error('AUTH_REQUIRED');
     }
     const createdTasks = await api.createDownloadTasks(title, sourceName, episodes, autoMerge);
+    if (userRef.current?.id !== currentUser.id) return;
     // Register the batch with the client-side auto-merge queue. The server also merges
     // autonomously; the queue exists to surface the completion toast and to retry when
     // the server-side merge fails.
@@ -852,8 +863,11 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads }) => {
       }
     }
     success(`成功将 ${episodes.length} 集加入下载调度队列！`);
-    // Refresh existing tasks in background
-    api.getDownloadTasks().then(tasks => setExistingTasks(tasks || [])).catch(() => {});
+    setExistingTasks(previous => {
+      const tasks = new Map(previous.map(task => [task.id, task]));
+      for (const task of createdTasks) tasks.set(task.id, task);
+      return Array.from(tasks.values());
+    });
   };
 
   // Filter and sort results

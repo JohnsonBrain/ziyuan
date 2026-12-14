@@ -2,8 +2,6 @@ package downloader
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"ziyuan-backend/internal/model"
 )
@@ -73,31 +71,40 @@ func (m *Manager) PauseTask(taskID string) error {
 	return nil
 }
 
-// RetryTask resets a failed or paused task to pending and re-queues it for download
-func (m *Manager) RetryTask(taskID string) error {
-	m.controlMu.Lock()
-	defer m.controlMu.Unlock()
+func (m *Manager) stopForRestart(taskID string) (*model.DownloadTask, error) {
 	task, err := m.db.GetTaskByID(taskID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if task.SourceName == "本地合并" || task.SourceURL == "" {
-		return fmt.Errorf("全集合并任务不能作为网络下载重试，请在已完成分集中重新发起合并")
+		return nil, fmt.Errorf("全集合并任务不能作为网络下载重试，请在已完成分集中重新发起合并")
 	}
 
 	if err := m.stopTaskWorker(taskID); err != nil {
-		return err
+		return nil, err
 	}
-	// Read the final persisted metrics after the old worker has finished.
 	task, err = m.db.GetTaskByID(taskID)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if task.Status == model.StatusCompleted {
+		return nil, fmt.Errorf("任务已完成，如需重新下载请新建任务")
 	}
 	m.mu.Lock()
 	// Reset auto-retry counter and backoff timer so manual retries receive fresh tolerance
 	delete(m.autoRetryCounts, taskID)
 	delete(m.retryWaitUntil, taskID)
 	m.mu.Unlock()
+	return task, nil
+}
+
+func (m *Manager) RetryTask(taskID string) error {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+	task, err := m.stopForRestart(taskID)
+	if err != nil {
+		return err
+	}
 
 	task.Status = model.StatusPending
 	task.ErrorMsg = ""
@@ -127,81 +134,11 @@ func (m *Manager) RetryTask(taskID string) error {
 
 // ResumeTask resumes a paused or failed task
 func (m *Manager) ResumeTask(taskID string) error {
-	task, err := m.db.GetTaskByID(taskID)
-	if err != nil {
-		return err
-	}
-	if task.SourceName == "本地合并" || task.SourceURL == "" {
-		return fmt.Errorf("全集合并任务不能作为网络下载恢复，请在已完成分集中重新发起合并")
-	}
 	return m.RetryTask(taskID)
 }
 
-// SwitchTaskSource cleanly switches an existing task to a new source URL and restarts it in-place,
 func (m *Manager) DeleteTask(taskID string, deleteFile bool) error {
-	m.controlMu.Lock()
-	defer m.controlMu.Unlock()
-	m.mu.Lock()
-	m.deletedTasks[taskID] = struct{}{}
-	delete(m.autoRetryCounts, taskID)
-	delete(m.retryWaitUntil, taskID)
-	m.mu.Unlock()
-
-	defer func() {
-		m.mu.Lock()
-		delete(m.deletedTasks, taskID)
-		m.mu.Unlock()
-	}()
-	if err := m.stopTaskWorker(taskID); err != nil {
-		return err
-	}
-
-	task, err := m.db.GetTaskByID(taskID)
-	if err == nil {
-		if task.AutoMergeBatchID != "" {
-			m.mu.Lock()
-			delete(m.autoMergeRetries, task.AutoMergeBatchID)
-			m.mu.Unlock()
-		}
-		settings, _ := m.db.GetSettings()
-		// Clean up temporary segments directory
-		if task.TempDir != "" {
-			_ = os.RemoveAll(task.TempDir)
-		}
-		if settings.DownloadDir != "" {
-			standardTemp := filepath.Join(settings.DownloadDir, ".temp", taskID)
-			_ = os.RemoveAll(standardTemp)
-		}
-		if deleteFile {
-			targetPath := task.FilePath
-			if targetPath == "" && task.RelativePath != "" && settings.DownloadDir != "" {
-				targetPath = filepath.Join(settings.DownloadDir, task.RelativePath)
-			}
-			if targetPath != "" {
-				_ = os.Remove(targetPath)
-				_ = os.Remove(targetPath + ".part")
-
-				// Prune empty parent series directory if no other files remain
-				parentDir := filepath.Dir(targetPath)
-				if entries, err := os.ReadDir(parentDir); err == nil && len(entries) == 0 {
-					_ = os.Remove(parentDir)
-
-					// Prune empty user root directory if no other series remain
-					userDir := filepath.Dir(parentDir)
-					downloadDirAbs, _ := filepath.Abs(settings.DownloadDir)
-					userDirAbs, _ := filepath.Abs(userDir)
-					if userDirAbs != "" && userDirAbs != downloadDirAbs {
-						if uEntries, err := os.ReadDir(userDir); err == nil && len(uEntries) == 0 {
-							_ = os.Remove(userDir)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	err = m.db.DeleteTask(taskID)
-	m.TriggerSchedule()
+	_, err := m.DeleteTasks([]string{taskID}, deleteFile)
 	return err
 }
 
@@ -209,7 +146,10 @@ func (m *Manager) DeleteTask(taskID string, deleteFile bool) error {
 func (m *Manager) TopTask(taskID string) error {
 	m.controlMu.Lock()
 	defer m.controlMu.Unlock()
-	maxPri, _ := m.db.GetMaxTaskPriority()
+	maxPri, err := m.db.GetMaxTaskPriority()
+	if err != nil {
+		return err
+	}
 	if err := m.db.SetTaskPriority(taskID, maxPri+10); err != nil {
 		return err
 	}
@@ -221,12 +161,17 @@ func (m *Manager) TopTask(taskID string) error {
 	m.mu.Unlock()
 
 	task, err := m.db.GetTaskByID(taskID)
-	if err == nil && (task.Status == model.StatusPaused || task.Status == model.StatusFailed) {
+	if err != nil {
+		return err
+	}
+	if task.Status == model.StatusPaused || task.Status == model.StatusFailed {
 		if task.SourceName != "本地合并" && task.SourceURL != "" {
 			task.Status = model.StatusPending
 			task.ErrorMsg = ""
 			task.SpeedBytesSec = 0
-			m.saveTask(task)
+			if err := m.db.SaveTaskState(task); err != nil {
+				return err
+			}
 
 			m.broadcast(model.DownloadEvent{
 				TaskID:             task.ID,
@@ -243,7 +188,7 @@ func (m *Manager) TopTask(taskID string) error {
 			})
 			m.TriggerSchedule()
 		}
-	} else if err == nil && task.Status == model.StatusPending {
+	} else if task.Status == model.StatusPending {
 		m.TriggerSchedule()
 	}
 	return nil

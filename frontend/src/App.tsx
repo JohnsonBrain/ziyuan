@@ -4,8 +4,7 @@ import { SearchPage } from './pages/SearchPage';
 import { ToastProvider, useToast } from './components/Toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AuthModal } from './components/AuthModal';
-import { api } from './services/api';
-import { processAutoMergeBatches } from './utils/autoMerge';
+import { useDownloadActivity } from './hooks/useDownloadActivity';
 import { WifiOff } from 'lucide-react';
 
 // Route-level code splitting: DownloadsPage and AdminPage are loaded asynchronously on demand
@@ -33,36 +32,15 @@ export const AppContent: React.FC = () => {
     } catch (_) {}
     return 'search';
   });
-  const [activeDownloadCount, setActiveDownloadCount] = useState(0);
   const [visitedTabs, setVisitedTabs] = useState<Set<NavTab>>(() => new Set([activeTab]));
   const [isOffline, setIsOffline] = useState(() => typeof navigator !== 'undefined' && !navigator.onLine);
   const { user, isAdmin, loading: authLoading } = useAuth();
   const { error: toastError, success: toastSuccess } = useToast();
-  const userRef = useRef(user);
   // handleTabChange is invoked from long-lived callbacks (desktop notification clicks,
   // SSE subscription) captured on mount. Reading the tab from a ref keeps those calls
   // correct instead of comparing against the tab that was active at mount time.
   const activeTabRef = useRef<NavTab>(activeTab);
   activeTabRef.current = activeTab;
-  // The SSE handlers below and the initial sync both mutate the same set, so it must
-  // outlive the subscription effect instead of being recreated on every mount.
-  const activeTasksRef = useRef<Set<string>>(new Set());
-
-  // Single initial sync of the downloads badge. It used to be duplicated: this effect and the
-  // subscription effect each fetched the full task list on every page load.
-  useEffect(() => {
-    userRef.current = user;
-    if (!user && !localStorage.getItem('zy_auth_token')) {
-      activeTasksRef.current.clear();
-      setActiveDownloadCount(0);
-      return;
-    }
-    api.getDownloadTasks().then((tasks) => {
-      const active = tasks.filter((t) => t.status === 'downloading' || t.status === 'merging');
-      activeTasksRef.current = new Set(active.map((t) => t.id));
-      setActiveDownloadCount(activeTasksRef.current.size);
-    }).catch(() => {});
-  }, [user]);
 
   const scrollPositions = useRef<Record<NavTab, number>>({
     search: 0,
@@ -139,82 +117,7 @@ export const AppContent: React.FC = () => {
     return () => cancelAnimationFrame(raf1);
   }, [activeTab]);
 
-  useEffect(() => {
-    const activeTasksSet = activeTasksRef.current;
-    let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const scheduleRefresh = () => {
-      if (!userRef.current && !localStorage.getItem('zy_auth_token')) return;
-      if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
-      refreshDebounceTimer = setTimeout(() => {
-        api.getDownloadTasks().then((tasks) => {
-          const active = tasks.filter((t) => t.status === 'downloading' || t.status === 'merging');
-          activeTasksSet.clear();
-          active.forEach((t) => activeTasksSet.add(t.id));
-          setActiveDownloadCount(activeTasksSet.size);
-
-          // Check if any auto-merge batches are now ready
-          processAutoMergeBatches(
-            tasks,
-            (mergedTitle) => {
-              toastSuccess(`《${mergedTitle}》全集已下载完成，已自动启动全集合并！`);
-              if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-                try {
-                  const notif = new Notification(`《${mergedTitle}》已自动开始合并`, {
-                    body: '所有分集下载就绪，正在后台拼接生成无缝单文件...',
-                  });
-                  notif.onclick = () => {
-                    window.focus();
-                    handleTabChange('downloads');
-                  };
-                } catch (_) {}
-              }
-            },
-            (errMsg) => {
-              toastError(`自动合并失败: ${errMsg}`);
-            },
-            userRef.current?.id
-          );
-        }).catch(() => {});
-      }, 1000);
-    };
-
-    // Listen to download events to keep badge fresh & trigger desktop notification
-    const unsubscribe = api.subscribeDownloadEvents((event) => {
-      if (event.status === 'downloading' || event.status === 'merging') {
-        activeTasksSet.add(event.taskId);
-        setActiveDownloadCount(activeTasksSet.size);
-      } else if (event.status === 'completed' || event.status === 'failed' || event.status === 'paused') {
-        activeTasksSet.delete(event.taskId);
-        setActiveDownloadCount(activeTasksSet.size);
-        // Debounced sync with backend to maintain consistency without spamming requests
-        scheduleRefresh();
-
-        if (event.status === 'completed') {
-          if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-            try {
-              const notif = new Notification(`《${event.title}》已下载完成`, {
-                body: `${event.episode} 已准备就绪，点击进入下载中心查看`,
-              });
-              notif.onclick = () => {
-                window.focus();
-                handleTabChange('downloads');
-              };
-            } catch (_) {}
-          }
-        }
-      }
-    });
-
-    // Resync active count / auto-merge state after SSE reconnect (missed events).
-    window.addEventListener('zy_sse_reconnected', scheduleRefresh);
-
-    return () => {
-      if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
-      window.removeEventListener('zy_sse_reconnected', scheduleRefresh);
-      unsubscribe();
-    };
-  }, [toastError, toastSuccess]);
+  const activity = useDownloadActivity(user?.id, () => handleTabChange('downloads'));
 
   // If user logs out while on admin tab, switch to search. Wait until the session has
   // been verified: right after a reload "user" is still empty, so acting on !isAdmin
@@ -268,17 +171,17 @@ export const AppContent: React.FC = () => {
       <Navbar
         activeTab={activeTab}
         setActiveTab={handleTabChange}
-        activeDownloadCount={activeDownloadCount}
+        activeDownloadCount={activity.count}
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <Suspense fallback={<PageLoadingSkeleton />}>
           <div style={{ display: activeTab === 'search' ? 'block' : 'none' }}>
-            <SearchPage onGoToDownloads={() => handleTabChange('downloads')} />
+            <SearchPage downloadTasks={activity.tasks} onGoToDownloads={() => handleTabChange('downloads')} />
           </div>
           {visitedTabs.has('downloads') && (
             <div style={{ display: activeTab === 'downloads' ? 'block' : 'none' }}>
-              <DownloadsPage />
+              <DownloadsPage key={user?.id} />
             </div>
           )}
           {isAdmin && visitedTabs.has('admin') && (

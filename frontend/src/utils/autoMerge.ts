@@ -32,7 +32,8 @@ export function registerAutoMergeBatch(
   outputName?: string,
   userId?: string
 ) {
-  if (!taskIds || taskIds.length < 2) return;
+  taskIds = Array.from(new Set(taskIds));
+  if (taskIds.length < 2) return;
   const batches = getAutoMergeBatches().filter((b) => Date.now() - b.createdAt <= MAX_BATCH_AGE_MS);
   // Merge into an existing batch only when this exact download is already registered
   // (both App and DownloadsPage register the same task ids). Matching on the title
@@ -119,6 +120,7 @@ async function runAutoMergeBatches(
     taskMap.set(t.id, t);
   }
 
+  const original = new Map(batches.map(batch => [batch.id, JSON.stringify(batch)]));
   const remaining: AutoMergeBatch[] = [];
 
   for (const batch of batches) {
@@ -214,9 +216,11 @@ async function runAutoMergeBatches(
     }
   }
 
-  // Re-read before persisting: batches registered while this run was awaiting a merge
-  // request are not part of the snapshot and must not be dropped.
-  const snapshotIds = new Set(batches.map((b) => b.id));
-  const untouched = getAutoMergeBatches().filter((b) => !snapshotIds.has(b.id));
-  localStorage.setItem(STORAGE_KEY, JSON.stringify([...remaining, ...untouched]));
+  const pending = new Map(remaining.map(batch => [batch.id, batch]));
+  const next = getAutoMergeBatches().flatMap(batch => {
+    if (original.get(batch.id) !== JSON.stringify(batch)) return [batch];
+    const updated = pending.get(batch.id);
+    return updated ? [updated] : [];
+  });
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
 }

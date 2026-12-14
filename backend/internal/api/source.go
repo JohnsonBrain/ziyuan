@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"crypto/md5"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -43,21 +45,17 @@ func (h *SourceHandler) GetSources(c *gin.Context) {
 func (h *SourceHandler) ToggleSource(c *gin.Context) {
 	id := c.Param("id")
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled *bool `json:"enabled" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid request body"})
 		return
 	}
 
-	// Toggling a source that no longer exists used to answer 200, so a stale list in
-	// another tab reported success while nothing changed.
-	if existing, err := h.db.GetSourceByID(id); err != nil || existing == nil {
+	if err := h.db.ToggleSource(id, *req.Enabled); errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "采集源不存在"})
 		return
-	}
-
-	if err := h.db.ToggleSource(id, req.Enabled); err != nil {
+	} else if err != nil {
 		internalError(c, "更新采集源状态", err)
 		return
 	}
@@ -66,19 +64,20 @@ func (h *SourceHandler) ToggleSource(c *gin.Context) {
 
 func (h *SourceHandler) BatchToggleSources(c *gin.Context) {
 	var req struct {
-		IDs     []string `json:"ids"`
-		Enabled bool     `json:"enabled"`
+		IDs     []string `json:"ids" binding:"required,min=1"`
+		Enabled *bool    `json:"enabled" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid request body"})
 		return
 	}
 
-	if err := h.db.BatchToggleSources(req.IDs, req.Enabled); err != nil {
+	count, err := h.db.BatchToggleSources(req.IDs, *req.Enabled)
+	if err != nil {
 		internalError(c, "批量更新采集源状态", err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "batch toggle success", "data": gin.H{"count": len(req.IDs), "enabled": req.Enabled}})
+	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "batch toggle success", "data": gin.H{"count": count, "enabled": *req.Enabled}})
 }
 
 func (h *SourceHandler) DeleteSource(c *gin.Context) {
@@ -88,12 +87,10 @@ func (h *SourceHandler) DeleteSource(c *gin.Context) {
 		return
 	}
 
-	if existing, err := h.db.GetSourceByID(id); err != nil || existing == nil {
+	if err := h.db.DeleteSource(id); errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "采集源不存在"})
 		return
-	}
-
-	if err := h.db.DeleteSource(id); err != nil {
+	} else if err != nil {
 		internalError(c, "删除采集源", err)
 		return
 	}
@@ -208,17 +205,13 @@ func (h *SourceHandler) AddSource(c *gin.Context) {
 		hash := md5.Sum([]byte(src.API))
 		src.ID = hex.EncodeToString(hash[:8])
 	}
-	// AddSource is an INSERT OR REPLACE keyed by this API-derived id, so re-adding a known
-	// endpoint used to overwrite its name/latency and silently re-enable a source the
-	// admin had disabled. Report the conflict instead.
-	if existing, lookupErr := h.db.GetSourceByID(src.ID); lookupErr == nil && existing != nil {
+	if err := h.db.AddSource(src); errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusConflict, gin.H{
 			"code":    409,
-			"message": fmt.Sprintf("该采集源接口已存在（%s），请勿重复添加", existing.Name),
+			"message": "该采集源接口已存在，请勿重复添加",
 		})
 		return
-	}
-	if err := h.db.AddSource(src); err != nil {
+	} else if err != nil {
 		internalError(c, "添加采集源", err)
 		return
 	}
@@ -275,14 +268,12 @@ func (h *SourceHandler) ImportSources(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "待导入的采集源列表为空"})
 		return
 	}
-	// Each item performs up to two extra lookups, so an unbounded list turns one request
-	// into thousands of statements.
 	if len(incoming) > maxImportSources {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": fmt.Sprintf("单次最多导入 %d 个采集源", maxImportSources)})
 		return
 	}
 
-	successCount := 0
+	valid := make([]storage.SourceImport, 0, len(incoming))
 	for _, item := range incoming {
 		s := item.Source
 		s.Name = strings.TrimSpace(s.Name)
@@ -308,28 +299,13 @@ func (h *SourceHandler) ImportSources(c *gin.Context) {
 			hash := md5.Sum([]byte(s.API))
 			s.ID = hex.EncodeToString(hash[:8])
 		}
-		if item.Enabled != nil {
-			s.Enabled = *item.Enabled
-		} else {
-			existing, err := h.db.GetSourceByID(s.ID)
-			if err == nil && existing != nil {
-				s.Enabled = existing.Enabled
-			} else {
-				s.Enabled = true
-			}
-		}
-		if s.LatencyMs == 0 {
-			existing, err := h.db.GetSourceByID(s.ID)
-			if err == nil && existing != nil && existing.LatencyMs != 0 {
-				s.LatencyMs = existing.LatencyMs
-			} else {
-				s.LatencyMs = -1
-			}
-		}
-		if err := h.db.AddSource(s); err == nil {
-			successCount++
-		}
+		valid = append(valid, storage.SourceImport{Source: s, Enabled: item.Enabled})
 	}
+	if err := h.db.ImportSources(valid); err != nil {
+		internalError(c, "导入采集源", err)
+		return
+	}
+	successCount := len(valid)
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    200,

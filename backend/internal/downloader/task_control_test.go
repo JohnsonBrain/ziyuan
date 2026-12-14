@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -105,6 +106,151 @@ func TestConcurrentCreationReservesPathsAcrossBatches(t *testing.T) {
 	}
 }
 
+func TestCompletedTaskKeepsExactOutput(t *testing.T) {
+	mgr, db := newAuditManager(t)
+	defer mgr.Shutdown()
+	saveAuditTask(t, db, "finished", model.StatusCompleted)
+	task, err := db.GetTaskByID("finished")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(filepath.Dir(task.FilePath), "ep1.mkv")
+	if err := os.WriteFile(sibling, []byte("independent recording"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.recoverInterruptedTasks()
+	if _, _, err := mgr.findTaskVideoFile(task); err == nil {
+		t.Fatal("accepted a different file for merging")
+	}
+	if mgr.BatchResume([]string{task.ID}) != 0 || mgr.RetryTask(task.ID) == nil {
+		t.Fatal("restarted a completed task")
+	}
+	if _, err := mgr.SwitchTaskSource(task.ID, "other", "https://example.com/new.mkv"); err == nil {
+		t.Fatal("switched a completed task")
+	}
+	if err := mgr.DeleteTask(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(sibling); err != nil || string(data) != "independent recording" {
+		t.Fatalf("sibling changed: %v", err)
+	}
+}
+
+func TestDeleteRollbackRestoresMediaAndPartialFile(t *testing.T) {
+	mgr, db := newAuditManager(t)
+	defer mgr.Shutdown()
+	saveAuditTask(t, db, "blocked", model.StatusCompleted)
+	task, err := db.GetTaskByID("blocked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{task.FilePath: "video", task.FilePath + ".part": "partial"}
+	for path, payload := range files {
+		if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture, err := sql.Open("sqlite", db.GetDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec(`CREATE TRIGGER abort_delete BEFORE DELETE ON download_tasks
+		BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DeleteTask(task.ID, true); err == nil {
+		t.Fatal("expected database deletion to fail")
+	}
+	if _, err := db.GetTaskByID(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.Exec("DROP TRIGGER abort_delete"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DeleteTask(task.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetTaskByID(task.ID); err != sql.ErrNoRows {
+		t.Fatalf("record was not removed: %v", err)
+	}
+	for path, payload := range files {
+		if data, err := os.ReadFile(path); err != nil || string(data) != payload {
+			t.Fatalf("file %q was not restored: %v", path, err)
+		}
+	}
+}
+
+func TestDeleteTasksRetainsFailedCleanup(t *testing.T) {
+	mgr, db := newAuditManager(t)
+	defer mgr.Shutdown()
+	saveAuditTask(t, db, "blocked", model.StatusFailed)
+	saveAuditTask(t, db, "ready", model.StatusPaused)
+	task, err := db.GetTaskByID("blocked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(task.FilePath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := mgr.DeleteTasks([]string{"blocked", "ready", "ready"}, true); count != 1 || err == nil {
+		t.Fatalf("deleted %d, err = %v", count, err)
+	}
+	remaining, err := db.GetAllTasks()
+	if err != nil || len(remaining) != 1 || remaining[0].ID != "blocked" {
+		t.Fatalf("remaining tasks = %+v, err = %v", remaining, err)
+	}
+	if _, err := os.Stat(task.FilePath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSplitAutoMergeWaitsForLastRequest(t *testing.T) {
+	mgr, db := newAuditManager(t)
+	defer mgr.Shutdown()
+	mgr.mu.Lock()
+	mgr.closing = true
+	mgr.mu.Unlock()
+	settings, err := db.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.DownloadDir = t.TempDir()
+	if err := db.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	episodes := []model.Episode{
+		{Name: "1", URL: "https://example.org/1.mp4"},
+		{Name: "2", URL: "https://example.org/2.mp4"},
+		{Name: "3", URL: "https://example.org/3.mp4"},
+	}
+	first, err := mgr.CreateTasksBatchWithBatchID("show", "source", "owner", "viewer", episodes[:2], true, "batch", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range first {
+		task.Status = model.StatusCompleted
+		if err := db.SaveTaskState(task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, claimed, err := db.ClaimAutoMergeBatch(first[0].AutoMergeBatchID, "owner"); err != nil || claimed {
+		t.Fatalf("early claim: %v, %v", claimed, err)
+	}
+	last, err := mgr.CreateTasksBatchWithBatchID("show", "source", "owner", "viewer", episodes[2:], true, "batch", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last[0].Status = model.StatusCompleted
+	if err := db.SaveTaskState(last[0]); err != nil {
+		t.Fatal(err)
+	}
+	ids, claimed, err := db.ClaimAutoMergeBatch("batch", "owner")
+	if err != nil || !claimed || len(ids) != 3 || ids[2] != last[0].ID {
+		t.Fatalf("final claim: %v, %v, %v", ids, claimed, err)
+	}
+}
+
 func TestTaskControlsWaitForPreviousWriter(t *testing.T) {
 	for _, action := range []string{"retry", "switch", "delete", "batch delete"} {
 		t.Run(action, func(t *testing.T) {
@@ -148,7 +294,7 @@ func TestTaskControlsWaitForPreviousWriter(t *testing.T) {
 				case "delete":
 					result <- mgr.DeleteTask(task.ID, false)
 				case "batch delete":
-					if n := mgr.BatchDelete([]string{task.ID}, false); n != 1 {
+					if n, err := mgr.DeleteTasks([]string{task.ID}, false); err != nil || n != 1 {
 						result <- os.ErrInvalid
 					} else {
 						result <- nil

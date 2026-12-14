@@ -1,12 +1,16 @@
 package downloader
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
 	"ziyuan-backend/internal/model"
+
+	"github.com/google/uuid"
 )
 
 // BatchPause pauses multiple tasks
@@ -31,18 +35,20 @@ func (m *Manager) BatchResume(taskIDs []string) int {
 	return count
 }
 
-// BatchDelete cancels and deletes multiple tasks in a single database transaction with aggregated file cleanup
-func (m *Manager) BatchDelete(taskIDs []string, deleteFile bool) int {
+func (m *Manager) DeleteTasks(taskIDs []string, deleteFile bool) (int, error) {
 	m.controlMu.Lock()
 	defer m.controlMu.Unlock()
 	if len(taskIDs) == 0 {
-		return 0
+		return 0, nil
+	}
+	settings, err := m.db.GetSettings()
+	if err != nil {
+		return 0, err
 	}
 
 	// 1. Cancel active running tasks and clear retries under manager lock
 	m.mu.Lock()
 	for _, id := range taskIDs {
-		m.deletedTasks[id] = struct{}{}
 		if at, running := m.activeTasks[id]; running {
 			at.cancel()
 		}
@@ -51,79 +57,61 @@ func (m *Manager) BatchDelete(taskIDs []string, deleteFile bool) int {
 	}
 	m.mu.Unlock()
 
-	requestedIDs := taskIDs
-	defer func() {
-		m.mu.Lock()
-		for _, id := range requestedIDs {
-			delete(m.deletedTasks, id)
-		}
-		m.mu.Unlock()
-	}()
-	// A worker that has not stopped still owns its files. Leave that task intact
-	// and exclude it from the atomic delete rather than racing its open handles.
+	defer m.TriggerSchedule()
 	readyIDs := make([]string, 0, len(taskIDs))
 	seen := make(map[string]bool, len(taskIDs))
+	parentDirs := make(map[string]struct{})
+	var staged []stagedTaskFile
+	var failures []error
 	for _, id := range taskIDs {
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
 		if err := m.stopTaskWorker(id); err != nil {
-			slog.Warn("batch delete skipped a worker that is still stopping", "task_id", id, "error", err)
+			failures = append(failures, err)
 			continue
 		}
-		readyIDs = append(readyIDs, id)
-	}
-	taskIDs = readyIDs
-	if len(taskIDs) == 0 {
-		return 0
-	}
-
-	// 2. Collect tasks, clean up temp directories and media files
-	settings, _ := m.db.GetSettings()
-	parentDirs := make(map[string]struct{})
-	for _, id := range taskIDs {
 		task, err := m.db.GetTaskByID(id)
-		if err != nil || task == nil {
+		if err != nil {
+			failures = append(failures, err)
 			continue
 		}
+		files, err := stageTaskFiles(task, settings.DownloadDir, deleteFile)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("清理任务 %s 失败: %w", id, err))
+			continue
+		}
+		staged = append(staged, files...)
+		readyIDs = append(readyIDs, id)
 
 		if task.AutoMergeBatchID != "" {
 			m.mu.Lock()
 			delete(m.autoMergeRetries, task.AutoMergeBatchID)
 			m.mu.Unlock()
 		}
+	}
 
-		if task.TempDir != "" {
-			_ = os.RemoveAll(task.TempDir)
-		}
-		if settings.DownloadDir != "" {
-			standardTemp := filepath.Join(settings.DownloadDir, ".temp", id)
-			_ = os.RemoveAll(standardTemp)
-		}
-
-		if deleteFile {
-			targetPath := task.FilePath
-			if targetPath == "" && task.RelativePath != "" && settings.DownloadDir != "" {
-				targetPath = filepath.Join(settings.DownloadDir, task.RelativePath)
-			}
-			if targetPath != "" {
-				_ = os.Remove(targetPath)
-				_ = os.Remove(targetPath + ".part")
-
-				parentDir := filepath.Dir(targetPath)
-				if parentDir != "" {
-					parentDirs[parentDir] = struct{}{}
-				}
-			}
+	affected, err := m.db.BatchDeleteTasks(readyIDs)
+	if err != nil {
+		return 0, errors.Join(errors.Join(failures...), err, restoreTaskFiles(staged))
+	}
+	for _, file := range staged {
+		if err := os.Remove(file.temporary); err != nil {
+			failures = append(failures, err)
+		} else {
+			parentDirs[filepath.Dir(file.original)] = struct{}{}
 		}
 	}
 
-	// 3. Prune empty parent series directories and user folders
 	if deleteFile && len(parentDirs) > 0 {
 		downloadDirAbs, _ := filepath.Abs(settings.DownloadDir)
 
 		for pDir := range parentDirs {
+			parentAbs, err := filepath.Abs(pDir)
+			if err != nil || parentAbs == downloadDirAbs || filepath.Dir(parentAbs) == downloadDirAbs {
+				continue
+			}
 			if entries, err := os.ReadDir(pDir); err == nil && len(entries) == 0 {
 				_ = os.Remove(pDir)
 
@@ -138,16 +126,68 @@ func (m *Manager) BatchDelete(taskIDs []string, deleteFile bool) int {
 		}
 	}
 
-	// 4. Batch delete records from database in a single atomic transaction
-	affected, err := m.db.BatchDeleteTasks(taskIDs)
-	if err != nil {
-		slog.Error("BatchDeleteTasks error", "error", err)
+	return int(affected), errors.Join(failures...)
+}
+
+type stagedTaskFile struct {
+	original  string
+	temporary string
+}
+
+func restoreTaskFiles(files []stagedTaskFile) error {
+	var failures []error
+	for _, file := range files {
+		if _, err := os.Lstat(file.original); !os.IsNotExist(err) {
+			failures = append(failures, fmt.Errorf("无法恢复原路径，文件保留在 %s", file.temporary))
+			continue
+		}
+		if err := os.Rename(file.temporary, file.original); err != nil {
+			failures = append(failures, err)
+		}
 	}
+	return errors.Join(failures...)
+}
 
-	// 5. Wake scheduler once
-	m.TriggerSchedule()
-
-	return int(affected)
+func stageTaskFiles(task *model.DownloadTask, root string, deleteFile bool) ([]stagedTaskFile, error) {
+	if task.TempDir != "" {
+		if err := os.RemoveAll(task.TempDir); err != nil {
+			return nil, err
+		}
+	}
+	if root != "" && task.ID != "" && filepath.IsLocal(task.ID) && filepath.Base(task.ID) == task.ID && task.ID != "." {
+		if err := os.RemoveAll(filepath.Join(root, ".temp", task.ID)); err != nil {
+			return nil, err
+		}
+	}
+	if !deleteFile {
+		return nil, nil
+	}
+	target := task.FilePath
+	if target == "" && root != "" && filepath.IsLocal(task.RelativePath) {
+		target = filepath.Join(root, task.RelativePath)
+	}
+	if target == "" {
+		return nil, nil
+	}
+	var staged []stagedTaskFile
+	for _, path := range []string{target + ".part", target} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err == nil && !info.Mode().IsRegular() {
+			err = fmt.Errorf("路径不是普通文件: %s", path)
+		}
+		if err != nil {
+			return nil, errors.Join(err, restoreTaskFiles(staged))
+		}
+		temporary := filepath.Join(filepath.Dir(path), ".deleting-"+uuid.NewString()+".part")
+		if err := os.Rename(path, temporary); err != nil {
+			return nil, errors.Join(err, restoreTaskFiles(staged))
+		}
+		staged = append(staged, stagedTaskFile{original: path, temporary: temporary})
+	}
+	return staged, nil
 }
 
 // CleanupUserTasks cancels all running tasks of a user and removes them from memory & scheduler
@@ -156,12 +196,12 @@ func (m *Manager) CleanupUserTasks(userID string, deleteFiles bool) error {
 	if err != nil {
 		return err
 	}
-	for _, t := range tasks {
-		if err := m.DeleteTask(t.ID, deleteFiles); err != nil {
-			slog.Warn("failed to delete user task during cleanup", "task_id", t.ID, "error", err)
-		}
+	ids := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		ids = append(ids, task.ID)
 	}
-	return nil
+	_, err = m.DeleteTasks(ids, deleteFiles)
+	return err
 }
 
 // Shutdown pauses all tasks cleanly
@@ -174,19 +214,18 @@ func (m *Manager) Shutdown() {
 		m.retryTimer.Stop()
 		m.retryTimer = nil
 	}
-	var tasksToSave []*activeTask
+	activeCount := len(m.activeTasks)
 	for _, at := range m.activeTasks {
 		at.mu.Lock()
-		if at.task != nil && (at.task.SourceName == "本地合并" || at.task.SourceURL == "" || at.task.Status == model.StatusMerging) {
+		if at.task != nil && at.task.Status == model.StatusMerging && (at.task.SourceName == "本地合并" || at.task.SourceURL == "") {
 			at.task.Status = model.StatusFailed
 			at.task.ErrorMsg = "服务关闭导致合并中断，请重新发起合并"
 			at.task.SpeedBytesSec = 0
-		} else if at.task != nil {
+		} else if at.task != nil && (at.task.Status == model.StatusDownloading || at.task.Status == model.StatusMerging) {
 			at.task.Status = model.StatusPaused
 		}
 		at.mu.Unlock()
 		at.cancel()
-		tasksToSave = append(tasksToSave, at)
 	}
 	m.mu.Unlock()
 
@@ -199,7 +238,7 @@ func (m *Manager) Shutdown() {
 	select {
 	case <-jobsDone:
 	case <-time.After(15 * time.Second):
-		slog.Warn("shutdown timed out waiting for active tasks to stop", "active", len(tasksToSave))
+		slog.Warn("shutdown timed out waiting for active tasks to stop", "active", activeCount)
 	}
 
 	// Stop the ticker/scheduler/temp-cleaner before the DB is closed.
@@ -214,7 +253,9 @@ func (m *Manager) Shutdown() {
 		slog.Warn("shutdown timed out waiting for background workers")
 	}
 
-	for _, at := range tasksToSave {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, at := range m.activeTasks {
 		at.mu.Lock()
 		snapshot := *at.task
 		at.mu.Unlock()

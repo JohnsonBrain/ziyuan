@@ -37,7 +37,6 @@ type Manager struct {
 	retryWaitUntil   map[string]time.Time
 	scheduleTrigger  chan struct{}
 	mergeSem         chan struct{}
-	deletedTasks     map[string]struct{}
 	autoMergeRetries map[string]int
 	mergingTitles    map[string]struct{}
 	retryTimer       *time.Timer
@@ -64,7 +63,6 @@ func NewManager(db *storage.DB) *Manager {
 		retryWaitUntil:   make(map[string]time.Time),
 		scheduleTrigger:  make(chan struct{}, 1),
 		mergeSem:         make(chan struct{}, 1),
-		deletedTasks:     make(map[string]struct{}),
 		autoMergeRetries: make(map[string]int),
 		mergingTitles:    make(map[string]struct{}),
 		stopCh:           make(chan struct{}),
@@ -139,18 +137,6 @@ func (m *Manager) recoverInterruptedTasks() bool {
 			}
 			m.saveTask(t)
 			slog.Info("recovered interrupted task", "title", t.Title, "episode", t.Episode, "status", t.Status)
-		} else if t.Status == model.StatusCompleted {
-			// Auto-sync real file path if .mp4 was recorded but only .ts exists
-			if _, err := os.Stat(t.FilePath); err != nil {
-				if realPath, _, err := m.findTaskVideoFile(t); err == nil {
-					t.FilePath = realPath
-					absBase, _ := filepath.Abs(settings.DownloadDir)
-					if rel, err := filepath.Rel(absBase, realPath); err == nil {
-						t.RelativePath = filepath.ToSlash(rel)
-					}
-					m.saveTask(t)
-				}
-			}
 		}
 	}
 
@@ -166,24 +152,13 @@ func (m *Manager) recoverInterruptedTasks() bool {
 
 // findTaskVideoFile locates the actual on-disk video file (.mp4, .ts, .mkv, .webm, etc.), handling relative/absolute discrepancies
 func (m *Manager) findTaskVideoFile(t *model.DownloadTask) (string, int64, error) {
-	settings, _ := m.db.GetSettings()
-	exts := []string{".mp4", ".ts", ".mkv", ".webm", ".mov", ".flv", ".avi", ".m4v"}
-	var candidates []string
-
-	if t.FilePath != "" {
-		candidates = append(candidates, t.FilePath)
-		base := strings.TrimSuffix(t.FilePath, filepath.Ext(t.FilePath))
-		for _, ext := range exts {
-			candidates = append(candidates, base+ext)
-		}
+	settings, err := m.db.GetSettings()
+	if err != nil {
+		return "", 0, err
 	}
-	if t.RelativePath != "" && settings.DownloadDir != "" {
-		fullRel := filepath.Join(settings.DownloadDir, t.RelativePath)
-		candidates = append(candidates, fullRel)
-		baseRel := filepath.Join(settings.DownloadDir, strings.TrimSuffix(t.RelativePath, filepath.Ext(t.RelativePath)))
-		for _, ext := range exts {
-			candidates = append(candidates, baseRel+ext)
-		}
+	candidates := []string{t.FilePath}
+	if filepath.IsLocal(t.RelativePath) && settings.DownloadDir != "" {
+		candidates = append(candidates, filepath.Join(settings.DownloadDir, t.RelativePath))
 	}
 
 	for _, p := range candidates {
@@ -192,16 +167,7 @@ func (m *Manager) findTaskVideoFile(t *model.DownloadTask) (string, int64, error
 		}
 		abs, err := filepath.Abs(p)
 		if err == nil {
-			if fi, err := os.Stat(abs); err == nil && fi.Size() > 0 && !fi.IsDir() {
-				if t.FilePath != abs {
-					t.FilePath = abs
-					absBase, _ := filepath.Abs(settings.DownloadDir)
-					cleanRel, err := filepath.Rel(absBase, abs)
-					if err == nil {
-						t.RelativePath = filepath.ToSlash(cleanRel)
-					}
-					m.saveTask(t)
-				}
+			if fi, err := os.Stat(abs); err == nil && fi.Size() > 0 && fi.Mode().IsRegular() {
 				return abs, fi.Size(), nil
 			}
 		}

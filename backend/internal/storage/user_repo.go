@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"database/sql"
 	"runtime"
 	"time"
 
@@ -129,12 +128,12 @@ func (s *DB) GetAllUsers() ([]*model.User, error) {
 		var u model.User
 		var role string
 		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &role, &u.Status, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt); err != nil {
-			continue
+			return nil, err
 		}
 		u.Role = model.UserRole(role)
 		users = append(users, &u)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
 func (s *DB) CountUsers() (int, error) {
@@ -202,18 +201,18 @@ func (s *DB) GetAdminStats() (*model.AdminStats, error) {
 
 	var stats model.AdminStats
 
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&stats.TotalUsers)
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM users WHERE status = 1").Scan(&stats.ActiveUsers)
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM sources").Scan(&stats.TotalSources)
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM sources WHERE enabled = 1").Scan(&stats.EnabledSources)
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM download_tasks").Scan(&stats.TotalTasks)
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM download_tasks WHERE status IN ('downloading', 'merging')").Scan(&stats.ActiveTasks)
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM download_tasks WHERE status = 'completed'").Scan(&stats.CompletedTasks)
-
-	var totalBytes sql.NullInt64
-	_ = s.db.QueryRow("SELECT SUM(total_bytes) FROM download_tasks WHERE status = 'completed'").Scan(&totalBytes)
-	if totalBytes.Valid {
-		stats.TotalStorageBytes = totalBytes.Int64
+	err := s.db.QueryRow(`
+		SELECT * FROM
+			(SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 1) FROM users),
+			(SELECT COUNT(*), COUNT(*) FILTER (WHERE enabled = 1) FROM sources),
+			(SELECT COUNT(*), COUNT(*) FILTER (WHERE status IN ('downloading','merging')),
+			        COUNT(*) FILTER (WHERE status = 'completed'),
+			        COALESCE(SUM(total_bytes) FILTER (WHERE status = 'completed'), 0)
+			 FROM download_tasks)
+	`).Scan(&stats.TotalUsers, &stats.ActiveUsers, &stats.TotalSources, &stats.EnabledSources,
+		&stats.TotalTasks, &stats.ActiveTasks, &stats.CompletedTasks, &stats.TotalStorageBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	stats.UptimeSeconds = int64(time.Since(serverStartTime).Seconds())

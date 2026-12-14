@@ -26,7 +26,7 @@ func (m *Manager) runMergeJob(ctx context.Context, at *activeTask, ffmpegPath, t
 
 	setFailed := func(msg string) {
 		at.mu.Lock()
-		if task.Status != model.StatusPaused {
+		if task.Status == model.StatusMerging {
 			task.Status = model.StatusFailed
 			task.ErrorMsg = msg
 		}

@@ -69,7 +69,7 @@ func (h *DownloadHandler) BatchAction(c *gin.Context) {
 		if (action == "resume" || action == "retry" || action == "pause") && (t.SourceName == "本地合并" || t.SourceURL == "" || t.Status == model.StatusMerging) {
 			continue
 		}
-		if len(req.TaskIDs) == 0 {
+		if len(req.TaskIDs) == 0 || action != "delete" {
 			switch action {
 			case "pause":
 				if t.Status != model.StatusDownloading && t.Status != model.StatusPending {
@@ -105,7 +105,11 @@ func (h *DownloadHandler) BatchAction(c *gin.Context) {
 	case "resume", "retry":
 		affected = h.manager.BatchResume(matchedIDs)
 	case "delete":
-		affected = h.manager.BatchDelete(matchedIDs, req.DeleteFile)
+		affected, err = h.manager.DeleteTasks(matchedIDs, req.DeleteFile)
+		if err != nil {
+			internalError(c, fmt.Sprintf("已删除 %d 个任务，清理其余任务", affected), err)
+			return
+		}
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "unsupported action: " + action})
 		return
