@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -228,4 +229,50 @@ func TestGzipMiddleware(t *testing.T) {
 			t.Fatalf("expected no Content-Encoding for SSE, got %q", w.Header().Get("Content-Encoding"))
 		}
 	})
+}
+
+func TestGzipNegotiationAndCacheVariation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(GzipMiddleware())
+	router.GET("/resource", func(c *gin.Context) {
+		c.Header("Vary", "Origin")
+		c.String(http.StatusOK, "payload")
+	})
+	for _, encoding := range []string{"gzip;q=0", "br, gzip;q=0.0", "gzip;q=0, *;q=1", "br"} {
+		t.Run(encoding, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/resource", nil)
+			req.Header.Set("Accept-Encoding", encoding)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if response.Header().Get("Content-Encoding") != "" || response.Body.String() != "payload" {
+				t.Fatalf("compressed a response the client rejected: %v", response.Header())
+			}
+		})
+	}
+	req := httptest.NewRequest(http.MethodGet, "/resource", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	vary := strings.Join(response.Header().Values("Vary"), ",")
+	if !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept-Encoding") {
+		t.Fatalf("lost cache variation headers: %q", vary)
+	}
+}
+
+func TestGzipDoesNotTransformByteRanges(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(GzipMiddleware())
+	router.GET("/resource", func(c *gin.Context) {
+		http.ServeContent(c.Writer, c.Request, "resource.txt", time.Time{}, strings.NewReader("0123456789"))
+	})
+	req := httptest.NewRequest(http.MethodGet, "/resource", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Range", "bytes=2-5")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	if response.Code != http.StatusPartialContent || response.Body.String() != "2345" || response.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("byte range was transformed: status=%d headers=%v bytes=%q", response.Code, response.Header(), response.Body.Bytes())
+	}
 }

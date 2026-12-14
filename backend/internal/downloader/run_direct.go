@@ -16,64 +16,7 @@ import (
 // runDirectFileTask downloads standalone files (.mp4 / .mkv / .webm) with resume support
 func (m *Manager) runDirectFileTask(ctx context.Context, at *activeTask) {
 	task := at.task
-	defer func() {
-		defer func() {
-			if at != nil && at.done != nil {
-				select {
-				case <-at.done:
-				default:
-					close(at.done)
-				}
-			}
-		}()
-
-		m.mu.Lock()
-		delete(m.activeTasks, task.ID)
-		_, isDeleted := m.deletedTasks[task.ID]
-		m.mu.Unlock()
-
-		if isDeleted {
-			m.TriggerSchedule()
-			return
-		}
-
-		// Snapshot the task under the lock: the speed ticker and Pause/Retry handlers
-		// read and mutate these fields concurrently, so every access must hold at.mu.
-		at.mu.Lock()
-		snapshot := *task
-		at.mu.Unlock()
-		if snapshot.Status != model.StatusDownloading {
-			snapshot.SpeedBytesSec = 0
-		}
-
-		// Guard: If task was cancelled and deleted from database, do not re-insert or broadcast
-		existing, _ := m.db.GetTaskByID(snapshot.ID)
-		if existing == nil {
-			m.TriggerSchedule()
-			return
-		}
-		if existing.Status == model.StatusPending && (snapshot.Status == model.StatusPaused || snapshot.Status == model.StatusFailed) {
-			m.TriggerSchedule()
-			return
-		}
-
-		m.saveTask(&snapshot)
-
-		m.broadcast(model.DownloadEvent{
-			TaskID:             snapshot.ID,
-			UserID:             snapshot.UserID,
-			Title:              snapshot.Title,
-			Episode:            snapshot.Episode,
-			Status:             snapshot.Status,
-			Progress:           snapshot.Progress,
-			DownloadedSegments: snapshot.DownloadedSegments,
-			TotalSegments:      snapshot.TotalSegments,
-			TotalBytes:         snapshot.TotalBytes,
-			ErrorMsg:           snapshot.ErrorMsg,
-		})
-
-		m.TriggerSchedule()
-	}()
+	defer m.finishDownloadTask(at)
 
 	settings, err := m.db.GetSettings()
 	if err != nil {
@@ -145,6 +88,7 @@ func (m *Manager) runDirectFileTask(ctx context.Context, at *activeTask) {
 
 	at.mu.Lock()
 	task.Status = model.StatusCompleted
+	task.ErrorMsg = ""
 	task.Progress = 100.0
 	task.DownloadedSegments = 1
 	task.SpeedBytesSec = 0
@@ -164,13 +108,4 @@ func (m *Manager) runDirectFileTask(ctx context.Context, at *activeTask) {
 	m.mu.Unlock()
 	slog.Info("direct file download completed", "file", completedSnapshot.FilePath, "bytes", completedSnapshot.TotalBytes)
 
-	// Persist completed status immediately to database before triggering auto-merge
-	// so concurrent ClaimAutoMergeBatch sees all completed episodes without race condition
-	m.saveTask(&completedSnapshot)
-
-	if completedSnapshot.AutoMergeBatchID != "" {
-		go m.checkAndTriggerAutoMerge(completedSnapshot.AutoMergeBatchID, completedSnapshot.UserID, completedSnapshot.Username, completedSnapshot.Title)
-	}
 }
-
-// checkAndTriggerAutoMerge verifies if all tasks of a batch are completed and automatically triggers episode merging on the server

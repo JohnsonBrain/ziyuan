@@ -61,7 +61,7 @@ func (s *DB) BatchUpdateTaskMetrics(tasks []*model.DownloadTask) error {
 	stmt, err := tx.Prepare(`
 		UPDATE download_tasks 
 		SET progress = ?, downloaded_segments = ?, total_segments = ?, total_bytes = ?, speed_bytes_sec = ?, updated_at = ?
-		WHERE id = ?
+		WHERE id = ? AND status = 'downloading'
 	`)
 	if err != nil {
 		return err
@@ -81,7 +81,13 @@ func (s *DB) BatchUpdateTaskMetrics(tasks []*model.DownloadTask) error {
 // BatchSaveTasks inserts or updates multiple download tasks in a single SQLite transaction using UPSERT,
 // reducing fsync overhead from N disk flushes to a single atomic flush without index rebuilding thrashing.
 func (s *DB) BatchSaveTasks(tasks []*model.DownloadTask) error {
-	if len(tasks) == 0 {
+	return s.SaveDownloadBatch(tasks, nil, "")
+}
+
+// SaveDownloadBatch assigns reused episodes and inserts new ones atomically, so
+// a finishing worker can never claim a partially assembled batch.
+func (s *DB) SaveDownloadBatch(tasks []*model.DownloadTask, reusedIDs []string, batchID string) error {
+	if len(tasks) == 0 && len(reusedIDs) == 0 {
 		return nil
 	}
 	s.mu.Lock()
@@ -93,6 +99,11 @@ func (s *DB) BatchSaveTasks(tasks []*model.DownloadTask) error {
 		return err
 	}
 	defer tx.Rollback()
+	for _, id := range reusedIDs {
+		if _, err := tx.Exec("UPDATE download_tasks SET auto_merge_batch_id = ? WHERE id = ?", batchID, id); err != nil {
+			return err
+		}
+	}
 
 	stmt, err := tx.Prepare(`
 		INSERT INTO download_tasks 

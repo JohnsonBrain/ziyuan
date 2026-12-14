@@ -3,6 +3,8 @@ package downloader
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,6 +46,39 @@ func (p *WorkerPool) DownloadSegments(
 	if err := os.MkdirAll(tempDir, 0755); err != nil {
 		return fmt.Errorf("create temp dir failed: %w", err)
 	}
+	// An index alone cannot identify a segment after a live window moves or a
+	// playlist changes. Old downloads without a fingerprint are refreshed once.
+	manifestPath := filepath.Join(tempDir, "playlist.sha256")
+	hash := sha256.New()
+	if err := json.NewEncoder(hash).Encode(playlist); err != nil {
+		return err
+	}
+	fingerprint := fmt.Sprintf("%x", hash.Sum(nil))
+	previous, err := os.ReadFile(manifestPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if string(previous) != fingerprint {
+		for _, dir := range []string{tempDir, filepath.Join(tempDir, "audio")} {
+			entries, err := os.ReadDir(dir)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if !entry.IsDir() && filepath.Ext(entry.Name()) == ".ts" {
+					if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := os.WriteFile(manifestPath, []byte(fingerprint), 0600); err != nil {
+			return err
+		}
+	}
 
 	type downloadJob struct {
 		seg     SegmentInfo
@@ -82,20 +117,20 @@ func (p *WorkerPool) DownloadSegments(
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	jobs := make(chan downloadJob, total)
-	for _, job := range jobsList {
-		jobs <- job
-	}
-	close(jobs)
-
+	var nextJob atomic.Int64
 	var wg sync.WaitGroup
 
-	for i := 0; i < p.concurrency; i++ {
+	for range min(p.concurrency, total) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 
-			for job := range jobs {
+			for {
+				idx := nextJob.Add(1) - 1
+				if idx >= int64(total) {
+					return
+				}
+				job := jobsList[idx]
 				select {
 				case <-childCtx.Done():
 					return
@@ -109,7 +144,11 @@ func (p *WorkerPool) DownloadSegments(
 
 				// Check if already downloaded (breakpoint resume)
 				if fi, err := os.Stat(segFile); err == nil {
-					if fi.Size() >= 512 && !isSuspiciousHTML(segFile) {
+					validSize := fi.Size() >= 512 || job.seg.Initialization && fi.Size() > 0
+					if job.seg.Range != nil {
+						validSize = fi.Size() > 0 && (job.seg.KeyURL != "" || fi.Size() == job.seg.Range.Length)
+					}
+					if validSize && !isSuspiciousHTML(segFile) {
 						current := atomic.AddInt32(&downloadedCount, 1)
 						if onProgress != nil {
 							onProgress(int(current), total, fi.Size(), false)
@@ -192,6 +231,9 @@ func (p *WorkerPool) downloadSingleSegment(
 			continue
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0")
+		if seg.Range != nil {
+			req.Header.Set("Range", "bytes="+seg.Range.bounds())
+		}
 
 		resp, err := p.client.Do(req)
 		if err != nil {
@@ -213,10 +255,10 @@ func (p *WorkerPool) downloadSingleSegment(
 			continue
 		}
 
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		if err := seg.Range.validateResponse(resp); err != nil {
 			resp.Body.Close()
 			stopWatchdog()
-			lastErr = fmt.Errorf("http status %d", resp.StatusCode)
+			lastErr = err
 			continue
 		}
 
@@ -228,6 +270,9 @@ func (p *WorkerPool) downloadSingleSegment(
 		}
 		if p.speedLimiter != nil {
 			reader = &ThrottledReader{r: reader, limiter: p.speedLimiter, ctx: attemptCtx}
+		}
+		if seg.Range != nil && seg.Range.Length < (1<<63)-1 {
+			reader = io.LimitReader(reader, seg.Range.Length+1)
 		}
 
 		partFile := dstPath + ".tmp"
@@ -247,7 +292,9 @@ func (p *WorkerPool) downloadSingleSegment(
 			if flushErr := bufWriter.Flush(); err == nil && flushErr != nil {
 				err = flushErr
 			}
-			tmpFile.Close()
+			if closeErr := tmpFile.Close(); err == nil {
+				err = closeErr
+			}
 			resp.Body.Close()
 			stopWatchdog()
 
@@ -256,14 +303,14 @@ func (p *WorkerPool) downloadSingleSegment(
 				lastErr = err
 				continue
 			}
-			if written < 512 {
+			if written == 0 || (seg.Range != nil && written != seg.Range.Length) || (seg.Range == nil && written < 512 && !seg.Initialization) {
 				_ = os.Remove(partFile)
 				lastErr = fmt.Errorf("segment payload too small or truncated (%d bytes)", written)
 				continue
 			}
 
 			// Validate against upstream anti-crawler/redirect HTML pages masquerading as 200 OK
-			if written < 4096 && isSuspiciousHTML(partFile) {
+			if isSuspiciousHTML(partFile) {
 				_ = os.Remove(partFile)
 				lastErr = fmt.Errorf("upstream returned HTML error/anti-spider page instead of video segment")
 				continue
@@ -292,6 +339,10 @@ func (p *WorkerPool) downloadSingleSegment(
 			lastErr = fmt.Errorf("encrypted segment exceeds %d byte limit", int64(maxEncryptedSegmentBytes))
 			continue
 		}
+		if seg.Range != nil && int64(len(data)) != seg.Range.Length {
+			lastErr = fmt.Errorf("encrypted segment range length mismatch")
+			continue
+		}
 
 		key, ok := keyMap[seg.KeyURL]
 		if !ok || len(key) != 16 {
@@ -306,12 +357,12 @@ func (p *WorkerPool) downloadSingleSegment(
 		}
 		data = decrypted
 
-		if len(data) < 512 {
+		if len(data) == 0 || seg.Range == nil && len(data) < 512 && !seg.Initialization {
 			lastErr = fmt.Errorf("decrypted segment payload too small (%d bytes)", len(data))
 			continue
 		}
 
-		if len(data) < 4096 && isSuspiciousHTMLBytes(data) {
+		if isSuspiciousHTMLBytes(data) {
 			lastErr = fmt.Errorf("upstream returned HTML error/anti-spider page instead of video segment")
 			continue
 		}

@@ -15,65 +15,7 @@ import (
 
 func (m *Manager) runM3U8Task(ctx context.Context, at *activeTask) {
 	task := at.task
-	defer func() {
-		defer func() {
-			if at != nil && at.done != nil {
-				select {
-				case <-at.done:
-				default:
-					close(at.done)
-				}
-			}
-		}()
-
-		m.mu.Lock()
-		delete(m.activeTasks, task.ID)
-		_, isDeleted := m.deletedTasks[task.ID]
-		m.mu.Unlock()
-
-		if isDeleted {
-			m.TriggerSchedule()
-			return
-		}
-
-		// Snapshot the task under the lock: the speed ticker and Pause/Retry handlers
-		// read and mutate these fields concurrently, so every access must hold at.mu.
-		at.mu.Lock()
-		snapshot := *task
-		at.mu.Unlock()
-		if snapshot.Status != model.StatusDownloading {
-			snapshot.SpeedBytesSec = 0
-		}
-
-		// Guard: If task was cancelled and deleted from database, do not re-insert or broadcast
-		existing, _ := m.db.GetTaskByID(snapshot.ID)
-		if existing == nil {
-			m.TriggerSchedule()
-			return
-		}
-		if existing.Status == model.StatusPending && (snapshot.Status == model.StatusPaused || snapshot.Status == model.StatusFailed) {
-			m.TriggerSchedule()
-			return
-		}
-
-		m.saveTask(&snapshot)
-
-		m.broadcast(model.DownloadEvent{
-			TaskID:             snapshot.ID,
-			UserID:             snapshot.UserID,
-			Title:              snapshot.Title,
-			Episode:            snapshot.Episode,
-			Status:             snapshot.Status,
-			Progress:           snapshot.Progress,
-			DownloadedSegments: snapshot.DownloadedSegments,
-			TotalSegments:      snapshot.TotalSegments,
-			TotalBytes:         snapshot.TotalBytes,
-			ErrorMsg:           snapshot.ErrorMsg,
-		})
-
-		// Trigger next queued task
-		m.TriggerSchedule()
-	}()
+	defer m.finishDownloadTask(at)
 
 	settings, err := m.db.GetSettings()
 	if err != nil {
@@ -136,13 +78,16 @@ func (m *Manager) runM3U8Task(ctx context.Context, at *activeTask) {
 	pool := NewWorkerPool(settings.MaxThreadsPerTask, m.speedLimiter)
 	at.mu.Lock()
 	task.TotalBytes = 0
+	task.DownloadedSegments = 0
+	task.Progress = 0
 	at.mu.Unlock()
-	err = pool.DownloadSegments(ctx, playlist, parsedSnapshot.TempDir, func(downloaded int, total int, newBytes int64, isNetworkTransfer bool) {
+	err = pool.DownloadSegments(ctx, playlist, parsedSnapshot.TempDir, func(_ int, total int, newBytes int64, isNetworkTransfer bool) {
 		at.mu.Lock()
-		task.DownloadedSegments = downloaded
+		// Worker callbacks may acquire this lock out of completion order.
+		task.DownloadedSegments++
 		task.TotalSegments = total
 		if total > 0 {
-			task.Progress = float64(downloaded) / float64(total) * 100.0
+			task.Progress = float64(task.DownloadedSegments) / float64(total) * 100.0
 		}
 		task.TotalBytes += newBytes
 		at.mu.Unlock()
@@ -214,7 +159,7 @@ func (m *Manager) runM3U8Task(ctx context.Context, at *activeTask) {
 	merger := NewMerger(settings.EnableFFmpeg, settings.FFmpegPath)
 	finalPath, err := func() (string, error) {
 		defer func() { <-m.mergeSem }()
-		return merger.MergeSegments(mergingSnapshot.TempDir, mergingSnapshot.FilePath, mergingSnapshot.TotalSegments, playlist.HasDiscontinuity)
+		return merger.mergePlaylist(ctx, playlist, mergingSnapshot.TempDir, mergingSnapshot.FilePath)
 	}()
 
 	if err != nil {
@@ -256,11 +201,4 @@ func (m *Manager) runM3U8Task(ctx context.Context, at *activeTask) {
 	m.mu.Unlock()
 	slog.Info("task completed", "title", completedSnapshot.Title, "episode", completedSnapshot.Episode, "file", finalPath)
 
-	// Persist completed status immediately to database before triggering auto-merge
-	// so concurrent ClaimAutoMergeBatch sees all completed episodes without race condition
-	m.saveTask(&completedSnapshot)
-
-	if completedSnapshot.AutoMergeBatchID != "" {
-		go m.checkAndTriggerAutoMerge(completedSnapshot.AutoMergeBatchID, completedSnapshot.UserID, completedSnapshot.Username, completedSnapshot.Title)
-	}
 }

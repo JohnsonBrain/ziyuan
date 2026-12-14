@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,14 +107,14 @@ func TestMergeSegmentsRejectsIncompleteSegmentSet(t *testing.T) {
 
 	m := NewMerger(false, "")
 	outPath := filepath.Join(base, "ep1.mp4")
-	if _, err := m.MergeSegments(tempDir, outPath, 3); err == nil || !strings.Contains(err.Error(), "segment count mismatch") {
+	if _, err := m.MergeSegments(context.Background(), tempDir, outPath, 3); err == nil || !strings.Contains(err.Error(), "segment count mismatch") {
 		t.Fatalf("expected a segment count mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(tempDir); err != nil {
 		t.Fatalf("temp dir must be preserved when the merge is refused: %v", err)
 	}
 
-	merged, err := m.MergeSegments(tempDir, outPath, 2)
+	merged, err := m.MergeSegments(context.Background(), tempDir, outPath, 2)
 	if err != nil {
 		t.Fatalf("merge with the expected segment count failed: %v", err)
 	}

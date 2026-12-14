@@ -24,7 +24,7 @@ COPY backend/go.mod backend/go.sum* ./
 RUN go mod download
 
 COPY backend/ ./
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -ldflags="-s -w" -o server ./cmd/server
+RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -ldflags="-s -w" -o server ./cmd/server
 
 # ==========================================
 # 阶段 3: 最小生产运行镜像 (Alpine + FFmpeg)

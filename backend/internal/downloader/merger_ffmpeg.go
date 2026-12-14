@@ -18,7 +18,7 @@ func EscapeFFmpegConcatPath(p string) string {
 	return strings.ReplaceAll(slashPath, "'", "'\\''")
 }
 
-func (m *Merger) mergeWithFFmpeg(tempDir string, files []string, mp4Path string, hasDiscontinuity bool) error {
+func (m *Merger) mergeWithFFmpeg(parent context.Context, tempDir string, files []string, mp4Path string, hasDiscontinuity bool) error {
 	listPath := filepath.Join(tempDir, "filelist.txt")
 	var sb strings.Builder
 	for _, f := range files {
@@ -32,7 +32,7 @@ func (m *Merger) mergeWithFFmpeg(tempDir string, files []string, mp4Path string,
 
 	absMp4Path, _ := filepath.Abs(mp4Path)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 
 	fflags := "+genpts"
@@ -68,7 +68,7 @@ func (m *Merger) mergeWithFFmpeg(tempDir string, files []string, mp4Path string,
 	}
 
 	// 2. Fallback: stream copy without bitstream filter (+faststart)
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx2, cancel2 := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel2()
 
 	args2 := []string{
@@ -97,7 +97,7 @@ func (m *Merger) mergeWithFFmpeg(tempDir string, files []string, mp4Path string,
 	}
 
 	// 3. Fallback: Stream-copy video and re-encode audio to unified AAC stereo 44.1kHz (fixes audio sample rate/channel variations)
-	ctx3, cancel3 := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx3, cancel3 := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel3()
 
 	args3 := []string{
@@ -132,7 +132,7 @@ func (m *Merger) mergeWithFFmpeg(tempDir string, files []string, mp4Path string,
 	return fmt.Errorf("ffmpeg concat failed: %v (bsf: %s; direct: %s; audio_fallback: %s)", err3, string(output), string(output2), string(output3))
 }
 
-func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFiles []string, mp4Path string, hasDiscontinuity bool) error {
+func (m *Merger) mergeMuxWithFFmpeg(parent context.Context, tempDir string, videoFiles []string, audioFiles []string, mp4Path string, hasDiscontinuity bool) error {
 	videoListPath := filepath.Join(tempDir, "filelist_video.txt")
 	var sbVideo strings.Builder
 	for _, f := range videoFiles {
@@ -154,7 +154,7 @@ func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFi
 	}
 
 	absMp4Path, _ := filepath.Abs(mp4Path)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Minute)
 	defer cancel()
 
 	fflags := "+genpts"
@@ -170,8 +170,8 @@ func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFi
 		"-f", "concat",
 		"-safe", "0",
 		"-i", "filelist_audio.txt",
-		"-map", "0:v:0?",
-		"-map", "1:a:0?",
+		"-map", "0:v:0",
+		"-map", "1:a:0",
 		"-c:v", "copy",
 		"-c:a", "copy",
 		"-bsf:a", "aac_adtstoasc",
@@ -188,6 +188,9 @@ func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFi
 	if _, err := cmd1.CombinedOutput(); err == nil {
 		return nil
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	// 2. Fallback: stream copy without bitstream filter
 	args2 := []string{
@@ -197,8 +200,8 @@ func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFi
 		"-f", "concat",
 		"-safe", "0",
 		"-i", "filelist_audio.txt",
-		"-map", "0:v:0?",
-		"-map", "1:a:0?",
+		"-map", "0:v:0",
+		"-map", "1:a:0",
 		"-c:v", "copy",
 		"-c:a", "copy",
 		"-fflags", fflags,
@@ -214,6 +217,9 @@ func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFi
 	if _, err := cmd2.CombinedOutput(); err == nil {
 		return nil
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	// 3. Fallback: Stream copy video, transcode audio to standard AAC stereo
 	args3 := []string{
@@ -223,8 +229,8 @@ func (m *Merger) mergeMuxWithFFmpeg(tempDir string, videoFiles []string, audioFi
 		"-f", "concat",
 		"-safe", "0",
 		"-i", "filelist_audio.txt",
-		"-map", "0:v:0?",
-		"-map", "1:a:0?",
+		"-map", "0:v:0",
+		"-map", "1:a:0",
 		"-c:v", "copy",
 		"-c:a", "aac",
 		"-ar", "44100",

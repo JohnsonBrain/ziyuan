@@ -34,17 +34,25 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 		return nil, fmt.Errorf("未检测到 FFmpeg 可执行程序，请在系统环境变量或系统设置中配置 FFmpeg 路径后重试")
 	}
 
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+
 	// Duplicate merge protection: check if an identical merge task for this user and title is already active or preparing
 	lockKey := userID + ":" + title
 	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("server is shutting down")
+	}
 	for _, at := range m.activeTasks {
 		// at.task fields are guarded by at.mu, not m.mu. Locking order is always
 		// m.mu -> at.mu (see speedTicker), so acquiring at.mu here is race-free.
 		at.mu.Lock()
-		match := at.task != nil && at.task.Status == model.StatusMerging && at.task.UserID == userID && at.task.Title == title
+		match := at.task != nil && at.task.SourceURL == "" && at.task.Status == model.StatusMerging && at.task.UserID == userID && at.task.Title == title
 		var existingTask *model.DownloadTask
 		if match {
-			existingTask = at.task
+			snapshot := *at.task
+			existingTask = &snapshot
 		}
 		at.mu.Unlock()
 		if match {
@@ -80,7 +88,9 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 	}
 
 	seriesDir := filepath.Join(settings.DownloadDir, cleanUser, cleanTitle)
-	_ = os.MkdirAll(seriesDir, 0755)
+	if err := os.MkdirAll(seriesDir, 0755); err != nil {
+		return nil, err
+	}
 
 	if strings.TrimSpace(customOutputName) == "" {
 		customOutputName = fmt.Sprintf("%s - 全集合并.mp4", cleanTitle)
@@ -95,7 +105,11 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 	}
 
 	outputPath := filepath.Join(seriesDir, cleanOutputName)
-	outputPath = EnsureUniqueFilePath(outputPath)
+	reserved, err := seriesOutputStems(m.db, seriesDir, filepath.ToSlash(filepath.Join(cleanUser, cleanTitle)))
+	if err != nil {
+		return nil, err
+	}
+	outputPath = allocateOutputPath(outputPath, reserved)
 	cleanOutputName = filepath.Base(outputPath)
 
 	var filePaths []string
@@ -181,6 +195,7 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 		}
 		return nil, fmt.Errorf("server is shutting down, merge task was not started")
 	}
+	snapshot := *mergedTask
 	m.activeTasks[mergedTaskID] = at
 	m.jobWG.Add(1)
 	m.mu.Unlock()
@@ -189,7 +204,7 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 		TaskID:             mergedTaskID,
 		UserID:             userID,
 		Title:              title,
-		Episode:            mergedTask.Episode,
+		Episode:            snapshot.Episode,
 		Status:             model.StatusMerging,
 		Progress:           0.0,
 		DownloadedSegments: 0,
@@ -202,5 +217,5 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 		m.runMergeJob(ctx, at, ffmpegPath, tempConcatDir, outputPath, totalBytes)
 	}()
 
-	return mergedTask, nil
+	return &snapshot, nil
 }

@@ -88,31 +88,32 @@ func (s *DB) getSettingsFromDB() (model.Settings, error) {
 }
 
 func (s *DB) getSettingsNoLock() model.Settings {
+	settings, _ := s.GetSettings()
+	return settings
+}
+
+func (s *DB) GetSettings() (model.Settings, error) {
 	s.settingsMu.RLock()
 	if s.cachedSettings != nil {
 		defer s.settingsMu.RUnlock()
-		return *s.cachedSettings
+		return *s.cachedSettings, nil
 	}
 	s.settingsMu.RUnlock()
 
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	if s.cachedSettings != nil {
-		return *s.cachedSettings
+		return *s.cachedSettings, nil
 	}
 	settings, err := s.getSettingsFromDB()
 	if err != nil {
 		// Do NOT cache the fallback: a transient SQLITE_BUSY/IO error must not pin
 		// defaults (including the fallback JWT secret) for the process lifetime.
 		slog.Warn("settings read failed; using uncached fallback", "error", err)
-		return settings
+		return settings, err
 	}
 	s.cachedSettings = &settings
-	return settings
-}
-
-func (s *DB) GetSettings() (model.Settings, error) {
-	return s.getSettingsNoLock(), nil
+	return settings, nil
 }
 
 func (s *DB) SaveSettings(settings model.Settings) error {

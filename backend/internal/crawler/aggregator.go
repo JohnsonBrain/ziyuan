@@ -63,8 +63,6 @@ func NewAggregator(db *storage.DB) *Aggregator {
 		breakers:     make(map[string]*sourceBreaker),
 		revalidating: make(map[string]struct{}),
 	}
-	// Periodically evict expired cache entries to prevent memory leaks
-	go agg.startCacheCleaner(5 * time.Minute)
 	return agg
 }
 

@@ -52,6 +52,7 @@ func isAllowedOrigin(origin string) bool {
 
 func CORSMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		addVaryHeader(c.Writer.Header(), "Origin")
 		origin := c.Request.Header.Get("Origin")
 		if origin != "" {
 			if isAllowedOrigin(origin) {
@@ -124,7 +125,7 @@ func redactedQuery(rawQuery string) string {
 	changed := false
 	for key := range values {
 		switch strings.ToLower(key) {
-		case "token", "mt", "access_token", "refresh_token":
+		case "token", "mt", "ticket", "access_token", "refresh_token":
 			values.Set(key, "***")
 			changed = true
 		}

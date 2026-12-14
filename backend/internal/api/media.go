@@ -49,6 +49,8 @@ func (h *DownloadHandler) StreamEvents(c *gin.Context) {
 		return
 	}
 
+	disconnectChan, unregister := auth.RegisterUserSession(userID)
+	defer unregister()
 	user, err := h.db.GetUserByID(userID)
 	if err != nil || user == nil || user.Status == 0 {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"code": 401, "message": "用户不存在或已被禁用"})
@@ -73,8 +75,8 @@ func (h *DownloadHandler) StreamEvents(c *gin.Context) {
 	eventChan := h.manager.SubscribeEvents()
 	defer h.manager.UnsubscribeEvents(eventChan)
 
-	disconnectChan, unregister := auth.RegisterUserSession(user.ID)
-	defer unregister()
+	// Establish the stream immediately, including when the queue is idle.
+	c.Writer.Flush()
 
 	notify := c.Request.Context().Done()
 	heartbeatTicker := time.NewTicker(25 * time.Second)

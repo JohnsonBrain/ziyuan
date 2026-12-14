@@ -34,7 +34,7 @@
 6. **用户注册、登录鉴权与权限体系 (JWT + Bcrypt)**：
    - 支持多用户自助注册与安全登录，基于标准 HMAC-SHA256 JWT 与 Bcrypt 强加密存储；
    - 细粒度角色访问控制（RBAC）：系统管理员 (`admin`) 与普通用户 (`user`)，接口级越权拦截防御；
-8. **生产级容器化支持**：
+7. **生产级容器化支持**：
    - 提供多阶段优化 `Dockerfile`（内置 Alpine + FFmpeg + 时区）；
    - 提供 `docker-compose.yml` 容器编排配置，支持一键无状态/挂载持久化运行。
 
@@ -43,7 +43,7 @@
 ## 🏗️ 技术架构
 
 - **后端**：
-  - 核心框架：Go 1.22+ & Gin (`github.com/gin-gonic/gin`)
+  - 核心框架：Go 1.27.3+ & Gin (`github.com/gin-gonic/gin`)
   - 数据存储：SQLite 嵌入式数据库 (`modernc.org/sqlite`，无 CGO 依赖)
   - 下载调度：自定义 WorkerPool + Queue Scheduler + M3U8 Index & Key 解密管道
 - **前端**：
@@ -58,7 +58,7 @@
 
 ### 1. 本地 Windows 一键启动（最便捷）
 直接双击根目录下的 `start.bat`：
-👉 [`start.bat`](file:///C:/Users/schro/Desktop/ziyuan/start.bat)
+👉 [`start.bat`](start.bat)
 
 启动脚本会自动完成以下工作：
 - 若 `frontend/dist` 不存在或传入 `--build`，自动执行前端依赖安装与打包（需要 Node.js/npm）；
@@ -70,7 +70,9 @@
 > start.bat --build
 > ```
 >
-> **运行环境要求**：Go 1.27+、Node.js 18+（仅首次构建前端时需要）。若未安装 Node.js，可先手动执行 `cd frontend && npm ci && npm run build`。
+> **运行环境要求**：Go 1.27.3+；Node.js 22.22.2+（22.x）、24.15.0+（24.x）或 26+（仅构建与测试前端时需要）。新环境请先安装 Node.js，再执行 `cd frontend && npm ci && npm run build`。
+
+> 可复制根目录的 `.env.example` 为 `.env` 配置首次管理员密码、可信代理网段等可选参数。留空 `ADMIN_PASSWORD` 时，首次启动会生成随机密码并输出到日志。
 
 > **Web 访问入口**：`http://localhost:8080`
 > 
@@ -100,6 +102,8 @@ TRUSTED_PROXIES=127.0.0.1 docker compose up -d
 
 `TRUSTED_PROXIES` 支持逗号分隔的 IP / CIDR（例如 `127.0.0.1,172.18.0.0/16`）；同机反代填 `127.0.0.1` 即可，容器网络按实际网段填写。未配置时启动日志会打印提示。
 
+上游 HTTPS 证书默认严格校验。只有已确认来源证书配置异常且接受连接被中间人拦截风险时，才设置 `ALLOW_INSECURE_TLS=true` 启用兼容回退；需要临时关闭回退时可设置 `DISABLE_TLS_FALLBACK=true`。
+
 ### 3. 前端独立开发模式
 ```bash
 cd frontend
@@ -122,7 +126,7 @@ ziyuan/
 │   │   ├── model/            # 数据结构实体定义
 │   │   └── storage/          # SQLite 数据库存储层 (自动导入源配置)
 │   ├── data/ziyuan.db        # SQLite 数据库文件
-│   └── server.exe            # 预编译后端可执行程序
+│   └── server.exe            # Windows 本地构建生成的后端程序
 ├── frontend/                 # React + TypeScript + Vite 前端
 │   ├── src/
 │   │   ├── components/       # 增强播放器、Toast、卡片、批量下载弹窗
@@ -139,3 +143,5 @@ ziyuan/
 ├── start.bat                 # Windows 一键启动脚本
 └── README.md
 ```
+
+项目优化的问题清单、处理顺序和验收结果见 [优化审计](docs/optimization-audit.md)。

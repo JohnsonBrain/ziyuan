@@ -1,5 +1,5 @@
 import { getErrorMessage } from '../utils/error';
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { User, AuthResponse } from '../types';
 import { api } from '../services/api';
 import { useToast } from '../components/Toast';
@@ -39,6 +39,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
   const pendingCallbackRef = useRef<(() => void | Promise<void>) | null>(null);
+  // Login/logout change identity; sliding token refreshes keep the same generation.
+  const sessionGeneration = useRef(0);
+  const profileRequest = useRef(0);
 
   const openLoginModal = (onSuccess?: (() => void) | React.MouseEvent) => {
     pendingCallbackRef.current = typeof onSuccess === 'function' ? onSuccess : null;
@@ -58,9 +61,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   // Fetch / refresh user profile on mount
-  const refreshUser = async () => {
+  const refreshUser = useCallback(async () => {
+    const generation = sessionGeneration.current;
+    const request = ++profileRequest.current;
+    const isCurrent = () => generation === sessionGeneration.current && request === profileRequest.current;
     const curToken = localStorage.getItem('zy_auth_token');
     if (!curToken) {
+      setToken(null);
       setUser(null);
       setLoading(false);
       return;
@@ -68,48 +75,71 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     try {
       const u = await api.getCurrentUser();
+      if (!isCurrent()) return;
+      setToken(localStorage.getItem('zy_auth_token'));
       setUser(u);
       localStorage.setItem('zy_auth_user', JSON.stringify(u));
     } catch (err) {
+      if (!isCurrent()) return;
       // Only an explicit authentication/authorization rejection (401/403) should
       // destroy the local session. A network failure or a 5xx response (e.g. the
       // backend is still starting up or restarting) must NOT log the user out;
       // keep the cached profile and let the next request re-validate the token.
       const status = typeof (err as { status?: unknown }).status === 'number' ? (err as { status: number }).status : 0;
-      if (status === 401 || status === 403) {
+      if ((status === 401 || status === 403) && localStorage.getItem('zy_auth_token') === curToken) {
         console.warn('Auth token expired, invalid or account disabled:', err);
         localStorage.removeItem('zy_auth_token');
         localStorage.removeItem('zy_auth_user');
+        sessionGeneration.current += 1;
         setToken(null);
         setUser(null);
+        window.dispatchEvent(new CustomEvent('zy_auth_changed'));
       } else {
         console.warn('Unable to verify session right now, keeping cached session:', err);
       }
     } finally {
-      setLoading(false);
+      if (request === profileRequest.current) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     refreshUser();
 
     const handleUnauthorized = (e: Event) => {
       const custom = e as CustomEvent<{ message?: string }>;
+      sessionGeneration.current += 1;
       localStorage.removeItem('zy_auth_token');
       localStorage.removeItem('zy_auth_user');
       setToken(null);
       setUser(null);
+      setLoading(false);
       setAuthModalMode('login');
       setShowAuthModal(true);
       window.dispatchEvent(new CustomEvent('zy_auth_changed'));
       error(custom.detail?.message || '登录会话已过期，请重新登录');
     };
 
-    window.addEventListener('zy_auth_unauthorized', handleUnauthorized);
-    return () => {
-      window.removeEventListener('zy_auth_unauthorized', handleUnauthorized);
+    const handleAuthChanged = () => {
+      setToken(localStorage.getItem('zy_auth_token'));
     };
-  }, [error]);
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== 'zy_auth_token' && event.key !== null) return;
+      sessionGeneration.current += 1;
+      setToken(localStorage.getItem('zy_auth_token'));
+      setUser(null);
+      void refreshUser();
+    };
+
+    window.addEventListener('zy_auth_unauthorized', handleUnauthorized);
+    window.addEventListener('zy_auth_changed', handleAuthChanged);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      sessionGeneration.current += 1;
+      window.removeEventListener('zy_auth_unauthorized', handleUnauthorized);
+      window.removeEventListener('zy_auth_changed', handleAuthChanged);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [error, refreshUser]);
 
   // Run any pending post-login action only after the new user has been committed and
   // children (e.g. SearchPage) have rendered with the updated auth context. This makes
@@ -129,42 +159,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [user]);
 
   const login = async (username: string, password: string, captchaId?: string, captchaCode?: string) => {
+    const generation = ++sessionGeneration.current;
     try {
       const res: AuthResponse = await api.login(username, password, captchaId, captchaCode);
+      if (generation !== sessionGeneration.current) return;
       localStorage.setItem('zy_auth_token', res.token);
       localStorage.setItem('zy_auth_user', JSON.stringify(res.user));
       setToken(res.token);
       setUser(res.user);
+      setLoading(false);
       setShowAuthModal(false);
       window.dispatchEvent(new CustomEvent('zy_auth_changed'));
       success(`欢迎回来，${res.user.username}！`);
     } catch (err) {
+      if (generation !== sessionGeneration.current) return;
       error(`登录失败: ${getErrorMessage(err) || err}`);
       throw err;
     }
   };
 
   const register = async (username: string, password: string) => {
+    const generation = ++sessionGeneration.current;
     try {
       const res: AuthResponse = await api.register(username, password);
+      if (generation !== sessionGeneration.current) return;
       localStorage.setItem('zy_auth_token', res.token);
       localStorage.setItem('zy_auth_user', JSON.stringify(res.user));
       setToken(res.token);
       setUser(res.user);
+      setLoading(false);
       setShowAuthModal(false);
       window.dispatchEvent(new CustomEvent('zy_auth_changed'));
       success(`注册成功！已为您自动登录为 ${res.user.role === 'admin' ? '系统管理员' : '普通用户'}`);
     } catch (err) {
+      if (generation !== sessionGeneration.current) return;
       error(`注册失败: ${getErrorMessage(err) || err}`);
       throw err;
     }
   };
 
   const logout = () => {
+    sessionGeneration.current += 1;
+    pendingCallbackRef.current = null;
     localStorage.removeItem('zy_auth_token');
     localStorage.removeItem('zy_auth_user');
     setToken(null);
     setUser(null);
+    setLoading(false);
     window.dispatchEvent(new CustomEvent('zy_auth_changed'));
     info('已安全退出登录');
   };

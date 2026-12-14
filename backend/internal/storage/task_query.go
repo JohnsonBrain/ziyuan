@@ -30,11 +30,12 @@ func (s *DB) GetPendingTasks(limit int) ([]*model.DownloadTask, error) {
 	var list []*model.DownloadTask
 	for rows.Next() {
 		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err == nil {
-			list = append(list, t)
+		if err != nil {
+			return nil, err
 		}
+		list = append(list, t)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (s *DB) GetAllTasks() ([]*model.DownloadTask, error) {
@@ -54,11 +55,12 @@ func (s *DB) GetAllTasks() ([]*model.DownloadTask, error) {
 	var list []*model.DownloadTask
 	for rows.Next() {
 		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err == nil {
-			list = append(list, t)
+		if err != nil {
+			return nil, err
 		}
+		list = append(list, t)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (s *DB) GetTasksByUser(userID string) ([]*model.DownloadTask, error) {
@@ -78,11 +80,12 @@ func (s *DB) GetTasksByUser(userID string) ([]*model.DownloadTask, error) {
 	var list []*model.DownloadTask
 	for rows.Next() {
 		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err == nil {
-			list = append(list, t)
+		if err != nil {
+			return nil, err
 		}
+		list = append(list, t)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 // GetTasksFiltered retrieves tasks with optional filtering by status, keyword, and user, supporting pagination
@@ -158,11 +161,12 @@ func (s *DB) GetTasksFiltered(userID, status, keyword string, page, limit int) (
 	var list []*model.DownloadTask
 	for rows.Next() {
 		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err == nil {
-			list = append(list, t)
+		if err != nil {
+			return nil, 0, err
 		}
+		list = append(list, t)
 	}
-	return list, total, nil
+	return list, total, rows.Err()
 }
 
 type TaskCountsSummary struct {
@@ -211,7 +215,7 @@ func (s *DB) GetTaskCounts(userID string) (TaskCountsSummary, error) {
 			summary.Other += count
 		}
 	}
-	return summary, nil
+	return summary, rows.Err()
 }
 
 // CountUnfinishedTasks counts tasks that are not completed. Switching DownloadDir is only
@@ -225,4 +229,24 @@ func (s *DB) CountUnfinishedTasks() (int, error) {
 	var count int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM download_tasks WHERE status <> ?", string(model.StatusCompleted)).Scan(&count)
 	return count, err
+}
+
+// SeriesOutputPaths includes paused and failed tasks: retries reuse their paths.
+func (s *DB) SeriesOutputPaths(relativeDir string) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`SELECT relative_path FROM download_tasks WHERE relative_path LIKE ? ESCAPE '\'`, escapeSQLLike(relativeDir+"/")+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, rows.Err()
 }

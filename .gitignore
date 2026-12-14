@@ -5,6 +5,10 @@ node_modules/
 # Production build outputs
 dist/
 */dist/
+.vitest/
+.env
+.env.*
+!.env.example
 
 # Binaries and executables
 *.exe

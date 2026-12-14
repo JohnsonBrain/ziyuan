@@ -57,8 +57,8 @@ func TestBatchUpdateTaskMetricsDoesNotChangeStatus(t *testing.T) {
 	if after.Status != model.StatusPaused {
 		t.Fatalf("metrics update reverted status to %q, want paused", after.Status)
 	}
-	if after.Progress != 55.5 || after.DownloadedSegments != 5 || after.SpeedBytesSec != 999 {
-		t.Fatalf("metrics were not persisted: %+v", after)
+	if after.Progress != paused.Progress || after.DownloadedSegments != paused.DownloadedSegments || after.SpeedBytesSec != paused.SpeedBytesSec {
+		t.Fatalf("stale metrics replaced the final snapshot: %+v", after)
 	}
 }
 

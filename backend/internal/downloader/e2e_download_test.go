@@ -59,7 +59,7 @@ func TestE2E_ParseDownloadMerge(t *testing.T) {
 
 	outPath := filepath.Join(t.TempDir(), "episode.ts")
 	merger := NewMerger(false, "")
-	mergedPath, err := merger.MergeSegments(tempDir, outPath, 2)
+	mergedPath, err := merger.MergeSegments(ctx, tempDir, outPath, 2)
 	if err != nil {
 		t.Fatalf("MergeSegments failed: %v", err)
 	}

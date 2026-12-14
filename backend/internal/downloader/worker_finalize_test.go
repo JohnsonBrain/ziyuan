@@ -2,10 +2,12 @@ package downloader
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +37,46 @@ func TestDownloadDirectFileReportsFinalizeRenameFailure(t *testing.T) {
 	err := pool.DownloadDirectFile(context.Background(), srv.URL+"/episode.mp4", dst, nil)
 	if err == nil {
 		t.Fatal("expected an error when the completed .part cannot be moved into place")
+	}
+}
+
+func TestDownloadDirectFileRejectsHTMLChallengePage(t *testing.T) {
+	page := "<!doctype html><html><body>access denied</body></html>"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte(page))
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "episode.mp4")
+	pool := &WorkerPool{client: srv.Client()}
+	err := pool.DownloadDirectFile(context.Background(), srv.URL+"/episode.mp4", dst, nil)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "html") {
+		t.Fatalf("expected HTML challenge response to fail, got %v", err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("challenge page was finalized as a video file: %v", err)
+	}
+}
+
+func TestResumedHTMLDoesNotOverwriteGoodPrefix(t *testing.T) {
+	page := "<html>" + strings.Repeat("error", 1200)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 1024-%d/%d", 1023+len(page), 1024+len(page)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(page))
+	}))
+	defer srv.Close()
+	dst := filepath.Join(t.TempDir(), "episode.mp4")
+	prefix := strings.Repeat("a", 1024)
+	if err := os.WriteFile(dst+".part", []byte(prefix), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&WorkerPool{client: srv.Client()}).DownloadDirectFile(context.Background(), srv.URL, dst, nil); err == nil {
+		t.Fatal("accepted HTML in resumed response")
+	}
+	if data, err := os.ReadFile(dst + ".part"); err != nil || string(data) != prefix {
+		t.Fatalf("partial changed: %v", err)
 	}
 }

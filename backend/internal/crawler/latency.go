@@ -19,6 +19,9 @@ import (
 // TestSourceLatency pings a source and measures round-trip time in milliseconds
 func (a *Aggregator) TestSourceLatency(ctx context.Context, src model.Source) int64 {
 	recordFailure := func() {
+		if ctx.Err() == context.Canceled {
+			return
+		}
 		a.recordSourceFailure(src.ID)
 		if err := a.db.UpdateSourceLatency(src.ID, -1, src.TotalResources); err != nil {
 			slog.Warn("failed to record source latency failure", "source_id", src.ID, "error", err)

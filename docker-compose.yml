@@ -11,11 +11,15 @@ services:
     environment:
       - PORT=8080
       - TZ=Asia/Shanghai
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - ALLOW_INSECURE_TLS=${ALLOW_INSECURE_TLS:-}
+      - DISABLE_TLS_FALLBACK=${DISABLE_TLS_FALLBACK:-}
     volumes:
       - ./data:/app/backend/data
       - ./downloads:/app/backend/downloads
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/health || exit 1"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -28,6 +28,7 @@ type Manager struct {
 	httpClient       *http.Client
 	activeTasks      map[string]*activeTask
 	mu               sync.RWMutex
+	controlMu        sync.Mutex
 	eventChans       map[chan model.DownloadEvent]struct{}
 	chanMu           sync.RWMutex
 	closing          bool
@@ -69,13 +70,16 @@ func NewManager(db *storage.DB) *Manager {
 		stopCh:           make(chan struct{}),
 	}
 
-	// Startup recovery: mark any interrupted tasks as paused
-	m.recoverInterruptedTasks()
+	// Startup recovery: mark interrupted tasks as paused and wake an existing queue.
+	pending := m.recoverInterruptedTasks()
 
 	m.bgWG.Add(3)
 	go func() { defer m.bgWG.Done(); m.speedTicker() }()
 	go func() { defer m.bgWG.Done(); m.scheduleWorker() }()
 	go func() { defer m.bgWG.Done(); m.startOrphanTempCleaner() }()
+	if pending {
+		m.TriggerSchedule()
+	}
 	return m
 }
 
@@ -90,7 +94,7 @@ func (m *Manager) isClosing() bool {
 // download itself continues, but a silent failure would let the in-memory status
 // drift from the database and be reverted on restart, so it must be visible.
 func (m *Manager) saveTask(t *model.DownloadTask) {
-	if err := m.db.SaveTask(t); err != nil {
+	if err := m.db.SaveTaskState(t); err != nil {
 		slog.Error("failed to persist task", "task_id", t.ID, "status", t.Status, "error", err)
 	}
 }
@@ -113,13 +117,18 @@ func (m *Manager) SetSpeedLimit(speedMB float64) {
 	slog.Info("global speed limit updated", "mbps", speedMB, "bytes_per_sec", bps)
 }
 
-func (m *Manager) recoverInterruptedTasks() {
+func (m *Manager) recoverInterruptedTasks() bool {
 	tasks, err := m.db.GetAllTasks()
 	if err != nil {
-		return
+		slog.Error("cannot recover download queue", "error", err)
+		return false
 	}
 	settings, _ := m.db.GetSettings()
+	pending := false
 	for _, t := range tasks {
+		if t.Status == model.StatusPending {
+			pending = true
+		}
 		if t.Status == model.StatusDownloading || t.Status == model.StatusMerging || (t.Status == model.StatusPaused && (t.SourceName == "本地合并" || t.SourceURL == "")) {
 			if t.SourceName == "本地合并" || t.SourceURL == "" {
 				t.Status = model.StatusFailed
@@ -152,6 +161,7 @@ func (m *Manager) recoverInterruptedTasks() {
 			slog.Info("cleaned up stale merge temp dir", "dir", mFolder)
 		}
 	}
+	return pending
 }
 
 // findTaskVideoFile locates the actual on-disk video file (.mp4, .ts, .mkv, .webm, etc.), handling relative/absolute discrepancies
@@ -201,6 +211,8 @@ func (m *Manager) findTaskVideoFile(t *model.DownloadTask) (string, int64, error
 
 // StartTask starts executing a download task
 func (m *Manager) StartTask(taskID string) error {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -279,6 +291,14 @@ func (m *Manager) StartTask(taskID string) error {
 	return nil
 }
 
+func (m *Manager) scheduleAutoMerge(batchID, userID, username, title string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closing {
+		m.jobWG.Go(func() { m.checkAndTriggerAutoMerge(batchID, userID, username, title) })
+	}
+}
+
 func (m *Manager) checkAndTriggerAutoMerge(batchID, userID, username, title string) {
 	if batchID == "" || m.isClosing() {
 		return
@@ -312,7 +332,7 @@ func (m *Manager) checkAndTriggerAutoMerge(batchID, userID, username, title stri
 		m.mu.Unlock()
 		if attempt <= 3 && !m.isClosing() {
 			time.AfterFunc(time.Duration(attempt)*45*time.Second, func() {
-				m.checkAndTriggerAutoMerge(batchID, userID, username, title)
+				m.scheduleAutoMerge(batchID, userID, username, title)
 			})
 		}
 		return

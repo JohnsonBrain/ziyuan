@@ -7,30 +7,6 @@ import (
 	"ziyuan-backend/internal/model"
 )
 
-func (a *Aggregator) startCacheCleaner(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	for range ticker.C {
-		a.cleanExpiredCache()
-	}
-}
-
-func (a *Aggregator) cleanExpiredCache() {
-	now := time.Now()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	for k, v := range a.cache {
-		if now.After(v.expires) {
-			delete(a.cache, k)
-		}
-	}
-	for k, v := range a.detailCache {
-		if now.After(v.staleUntil) {
-			delete(a.detailCache, k)
-		}
-	}
-}
-
 const (
 	maxCacheEntries       = 500
 	maxDetailCacheEntries = 1000

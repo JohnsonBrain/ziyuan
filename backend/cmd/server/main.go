@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,8 +43,8 @@ func loadDotEnv(paths ...string) {
 				key := strings.TrimSpace(parts[0])
 				val := strings.TrimSpace(parts[1])
 				// Strip surrounding quotes
-				if (strings.HasPrefix(val, "\"") && strings.HasSuffix(val, "\"")) ||
-					(strings.HasPrefix(val, "'") && strings.HasSuffix(val, "'")) {
+				if len(val) >= 2 && ((strings.HasPrefix(val, "\"") && strings.HasSuffix(val, "\"")) ||
+					(strings.HasPrefix(val, "'") && strings.HasSuffix(val, "'"))) {
 					val = val[1 : len(val)-1]
 				}
 				// Do not overwrite variables already present in the host/container
@@ -75,12 +77,18 @@ func configureLogging() {
 }
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	loadDotEnv(".env", "../.env", filepath.Join("data", ".env"))
 	configureLogging()
 	log.Println("==================================================")
 	log.Println("  影视资源采集与下载聚合系统 (Ziyuan Aggregator)  ")
 	log.Println("==================================================")
-
-	loadDotEnv(".env", "../.env", filepath.Join("data", ".env"))
 
 	dataDir := os.Getenv("DATA_DIR")
 	if dataDir == "" {
@@ -95,8 +103,7 @@ func main() {
 
 	db, err := storage.InitDB(dbPath, jsonPath)
 	if err != nil {
-		slog.Error("failed to initialize SQLite", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize SQLite: %w", err)
 	}
 	defer db.Close()
 	slog.Info("database initialized successfully")
@@ -119,13 +126,15 @@ func main() {
 	aggregator := crawler.NewAggregator(db)
 	manager := downloader.NewManager(db)
 
-	bgStop := make(chan struct{})
+	serviceCtx, stopService := context.WithCancel(context.Background())
+	defer stopService()
+	var background sync.WaitGroup
 
 	// Daily automated maintenance: SQLite snapshot backup rotation and orphaned temp chunks GC
-	go startDailyMaintenance(db, manager, bgStop)
+	background.Go(func() { startDailyMaintenance(db, serviceCtx.Done()) })
 
 	// Periodically test CMS source latency in background and update database rankings
-	go startPeriodicSourceHealthCheck(aggregator, bgStop)
+	background.Go(func() { startPeriodicSourceHealthCheck(aggregator, serviceCtx) })
 
 	router := api.SetupRouter(db, aggregator, manager)
 
@@ -135,8 +144,9 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    ":" + port,
-		Handler: router,
+		Addr:        ":" + port,
+		BaseContext: func(net.Listener) context.Context { return serviceCtx },
+		Handler:     router,
 		// ReadHeaderTimeout and IdleTimeout stop half-open or idle connections from
 		// pinning a goroutine and a file descriptor forever (Slowloris). WriteTimeout is
 		// intentionally left unset: it would cut SSE streams and large Range responses.
@@ -161,12 +171,14 @@ func main() {
 
 	select {
 	case <-quit:
-	case err := <-serverErr:
+	case err = <-serverErr:
 		// Fall through to the normal cleanup instead of log.Fatalf, which would skip
 		// the deferred database close and leave active tasks unpersisted.
 		slog.Error("server error", "error", err)
 	}
 
+	signal.Stop(quit)
+	stopService()
 	slog.Info("shutting down server gracefully")
 
 	// 1. Shutdown HTTP server first to reject new requests and drain in-flight handlers
@@ -181,13 +193,13 @@ func main() {
 
 	// 2. Pause active download tasks cleanly and persist state
 	manager.Shutdown()
-	close(bgStop)
+	background.Wait()
 	slog.Info("all active download tasks paused and saved")
 
-	slog.Info("server exited cleanly")
+	return err
 }
 
-func startDailyMaintenance(db *storage.DB, mgr *downloader.Manager, stop <-chan struct{}) {
+func startDailyMaintenance(db *storage.DB, stop <-chan struct{}) {
 	// Initial maintenance check 1 minute after startup
 	initial := time.NewTimer(1 * time.Minute)
 	select {
@@ -195,7 +207,7 @@ func startDailyMaintenance(db *storage.DB, mgr *downloader.Manager, stop <-chan 
 		initial.Stop()
 		return
 	case <-initial.C:
-		performDailyMaintenance(db, mgr)
+		performDailyMaintenance(db)
 	}
 
 	ticker := time.NewTicker(24 * time.Hour)
@@ -205,24 +217,16 @@ func startDailyMaintenance(db *storage.DB, mgr *downloader.Manager, stop <-chan 
 		case <-stop:
 			return
 		case <-ticker.C:
-			performDailyMaintenance(db, mgr)
+			performDailyMaintenance(db)
 		}
 	}
 }
 
-func performDailyMaintenance(db *storage.DB, mgr *downloader.Manager) {
+func performDailyMaintenance(db *storage.DB) {
 	// 1. Auto backup SQLite DB
 	performAutoBackup(db)
 
-	// 2. Auto-recycle orphaned temporary segment directories to keep disk lean
-	if mgr != nil {
-		cleaned, _, freedFormat, err := mgr.CleanTempDirs(false)
-		if err == nil && cleaned > 0 {
-			slog.Info("auto-cleaned orphaned temp directories", "dirs", cleaned, "freed", freedFormat)
-		}
-	}
-
-	// 3. Clean stale watch history (>90 days) and vacuum SQLite database
+	// Clean stale watch history and reclaim database pages.
 	if db != nil {
 		deleted, err := db.CleanOldWatchHistory(90)
 		if err != nil {
@@ -285,15 +289,15 @@ func performAutoBackup(db *storage.DB) {
 	}
 }
 
-func startPeriodicSourceHealthCheck(agg *crawler.Aggregator, stop <-chan struct{}) {
+func startPeriodicSourceHealthCheck(agg *crawler.Aggregator, parent context.Context) {
 	// Initial health check 30 seconds after server startup
 	initial := time.NewTimer(30 * time.Second)
 	select {
-	case <-stop:
+	case <-parent.Done():
 		initial.Stop()
 		return
 	case <-initial.C:
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 		slog.Info("running initial background ping for CMS sources")
 		results := agg.TestAllSources(ctx)
 		cancel()
@@ -305,10 +309,10 @@ func startPeriodicSourceHealthCheck(agg *crawler.Aggregator, stop <-chan struct{
 	defer ticker.Stop()
 	for {
 		select {
-		case <-stop:
+		case <-parent.Done():
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 			slog.Info("running scheduled 12-hour background ping")
 			results := agg.TestAllSources(ctx)
 			cancel()

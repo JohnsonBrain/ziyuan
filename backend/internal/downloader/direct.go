@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -23,11 +24,7 @@ func isSuspiciousHTML(filePath string) bool {
 	defer f.Close()
 	buf := make([]byte, 512)
 	n, _ := f.Read(buf)
-	if n > 0 {
-		lower := strings.ToLower(string(buf[:n]))
-		return strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<script")
-	}
-	return false
+	return isSuspiciousHTMLBytes(buf[:n])
 }
 
 func isSuspiciousHTMLBytes(data []byte) bool {
@@ -99,17 +96,57 @@ func (p *WorkerPool) DownloadDirectFile(
 
 	var file *os.File
 	var totalBytes int64
+	var rangeLength int64
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(directDownloadStallTimeout, func() {
+		stalled.Store(true)
+		cancelAttempt()
+	})
+	defer stallTimer.Stop()
+	body := bufio.NewReader(&watchdogReader{r: resp.Body, onProgress: func() { stallTimer.Reset(directDownloadStallTimeout) }})
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+		prefix, peekErr := body.Peek(512)
+		if peekErr != nil && peekErr != io.EOF {
+			if stalled.Load() {
+				return fmt.Errorf("direct download timeout: %w", peekErr)
+			}
+			return peekErr
+		}
+		if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") || isSuspiciousHTMLBytes(prefix) {
+			return fmt.Errorf("upstream returned HTML instead of a video file")
+		}
+	}
 
 	if resp.StatusCode == http.StatusPartialContent && startOffset > 0 {
+		contentRange := strings.Fields(resp.Header.Get("Content-Range"))
+		if len(contentRange) != 2 || !strings.EqualFold(contentRange[0], "bytes") {
+			return fmt.Errorf("invalid HTTP Content-Range for resumed download: %q", resp.Header.Get("Content-Range"))
+		}
+		rangeBounds := strings.Split(contentRange[1], "/")
+		if len(rangeBounds) != 2 {
+			return fmt.Errorf("invalid HTTP Content-Range for resumed download: %q", resp.Header.Get("Content-Range"))
+		}
+		byteRange := strings.Split(rangeBounds[0], "-")
+		if len(byteRange) != 2 {
+			return fmt.Errorf("invalid HTTP Content-Range for resumed download: %q", resp.Header.Get("Content-Range"))
+		}
+		rangeStart, startErr := strconv.ParseInt(byteRange[0], 10, 64)
+		rangeEnd, endErr := strconv.ParseInt(byteRange[1], 10, 64)
+		rangeTotal, totalErr := strconv.ParseInt(rangeBounds[1], 10, 64)
+		if startErr != nil || endErr != nil || totalErr != nil ||
+			rangeStart != startOffset || rangeEnd < rangeStart || rangeTotal <= rangeEnd {
+			return fmt.Errorf("HTTP Content-Range does not match resumed offset %d: %q", startOffset, resp.Header.Get("Content-Range"))
+		}
+		rangeLength = rangeEnd - rangeStart + 1
+		if resp.ContentLength >= 0 && resp.ContentLength != rangeLength {
+			return fmt.Errorf("HTTP Content-Length %d does not match Content-Range %q", resp.ContentLength, resp.Header.Get("Content-Range"))
+		}
+
 		file, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			return fmt.Errorf("open partial file failed: %w", err)
 		}
-		if resp.ContentLength > 0 {
-			totalBytes = startOffset + resp.ContentLength
-		} else {
-			totalBytes = 0
-		}
+		totalBytes = rangeTotal
 	} else if resp.StatusCode == http.StatusOK {
 		file, err = os.Create(partPath)
 		if err != nil {
@@ -123,14 +160,13 @@ func (p *WorkerPool) DownloadDirectFile(
 		}
 	} else if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && startOffset > 0 {
 		contentRange := resp.Header.Get("Content-Range")
-		var totalLen int64
-		// Standard HTTP 416 Content-Range format: "bytes */<totalLength>"
-		if _, scanErr := fmt.Sscanf(contentRange, "bytes */%d", &totalLen); scanErr == nil && totalLen > 0 && totalLen == startOffset {
-			// The local .part file already contains the complete payload. Windows refuses to
-			// rename over an existing file, so drop any stale destination first and treat a
-			// failed rename as an error: returning success here would mark the task completed
-			// while dstPath never materialised.
-			_ = os.Remove(dstPath)
+		size, ok := strings.CutPrefix(strings.ToLower(contentRange), "bytes */")
+		totalLen, parseErr := strconv.ParseInt(size, 10, 64)
+		if ok && parseErr == nil && totalLen == startOffset {
+			if isSuspiciousHTML(partPath) {
+				_ = os.Remove(partPath)
+				return fmt.Errorf("partial file contains HTML instead of video")
+			}
 			if renameErr := os.Rename(partPath, dstPath); renameErr != nil {
 				return fmt.Errorf("finalize completed partial file failed: %w", renameErr)
 			}
@@ -153,20 +189,6 @@ func (p *WorkerPool) DownloadDirectFile(
 
 	// Stall watchdog: abort only after a period of zero received bytes. Any progress
 	// resets the timer, so multi-hour downloads are no longer capped by a total timeout.
-	var stalled atomic.Bool
-	stallTimer := time.AfterFunc(directDownloadStallTimeout, func() {
-		stalled.Store(true)
-		cancelAttempt()
-	})
-	defer stallTimer.Stop()
-
-	body := &watchdogReader{
-		r: resp.Body,
-		onProgress: func() {
-			stallTimer.Reset(directDownloadStallTimeout)
-		},
-	}
-
 	throttled := &ThrottledReader{r: body, limiter: p.speedLimiter, ctx: attemptCtx}
 	bufWriter := bufio.NewWriterSize(file, 64*1024)
 
@@ -183,6 +205,12 @@ func (p *WorkerPool) DownloadDirectFile(
 
 		n, rErr := throttled.Read(buf)
 		if n > 0 {
+			if rangeLength > 0 && int64(n) > rangeLength-(downloaded-startOffset) {
+				if err := file.Truncate(startOffset); err != nil {
+					return err
+				}
+				return fmt.Errorf("upstream exceeded the requested byte range")
+			}
 			if _, wErr := bufWriter.Write(buf[:n]); wErr != nil {
 				return wErr
 			}
@@ -208,15 +236,21 @@ func (p *WorkerPool) DownloadDirectFile(
 	if err := bufWriter.Flush(); err != nil {
 		return err
 	}
-	_ = file.Close()
+	if err := file.Close(); err != nil {
+		return err
+	}
 
 	if downloaded == 0 {
 		_ = os.Remove(partPath)
 		return fmt.Errorf("direct download failed: received 0 bytes from server")
 	}
+	if isSuspiciousHTML(partPath) {
+		_ = os.Remove(partPath)
+		return fmt.Errorf("upstream returned HTML error/anti-spider page instead of a video file")
+	}
 
 	if totalBytes > 0 && downloaded < totalBytes {
-		return fmt.Errorf("direct download truncated: received %d of %d bytes", downloaded, totalBytes)
+		return fmt.Errorf("direct download truncated: received %d of %d bytes: %w", downloaded, totalBytes, io.ErrUnexpectedEOF)
 	}
 
 	fi, statErr := os.Stat(partPath)
@@ -225,7 +259,6 @@ func (p *WorkerPool) DownloadDirectFile(
 		return fmt.Errorf("direct download failed: output file is empty (0 bytes)")
 	}
 
-	_ = os.Remove(dstPath)
 	if err := os.Rename(partPath, dstPath); err != nil {
 		return fmt.Errorf("finalize direct download file failed: %w", err)
 	}

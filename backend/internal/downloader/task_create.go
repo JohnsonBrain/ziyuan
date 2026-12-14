@@ -1,6 +1,8 @@
 package downloader
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,76 +16,14 @@ import (
 
 // CreateTask creates and queues a new download task inside a user-isolated series folder
 func (m *Manager) CreateTask(title, episode, sourceName, sourceURL, userID, username string) (*model.DownloadTask, error) {
-	// Deduplicate: if an active task (pending, downloading, merging) already exists for this episode, reuse it
-	if existing, _ := m.db.GetActiveTaskByUserTitleEpisode(userID, title, episode); existing != nil {
-		return existing, nil
+	if strings.TrimSpace(episode) == "" {
+		episode = "正片"
 	}
-
-	settings, err := m.db.GetSettings()
+	tasks, err := m.CreateTasksBatch(title, sourceName, userID, username, []model.Episode{{Name: episode, URL: sourceURL}})
 	if err != nil {
 		return nil, err
 	}
-
-	if err := m.CheckDiskSpaceGuard(); err != nil {
-		return nil, err
-	}
-
-	taskID := uuid.New().String()
-	cleanTitle := sanitizeFilename(title)
-	if cleanTitle == "" {
-		cleanTitle = "未命名影视"
-	}
-	title = strings.TrimSpace(title)
-	if title == "" {
-		title = cleanTitle
-	}
-	cleanEp := sanitizeFilename(episode)
-	if cleanEp == "" {
-		cleanEp = "正片"
-	}
-
-	cleanUser := sanitizeFilename(username)
-	if cleanUser == "" {
-		cleanUser = "default"
-	}
-
-	// User-isolated series directory: downloads/{user}/{cleanTitle}/
-	seriesDir := filepath.Join(settings.DownloadDir, cleanUser, cleanTitle)
-	_ = os.MkdirAll(seriesDir, 0755)
-
-	ext := detectVideoExtension(sourceURL)
-	filename := fmt.Sprintf("%s - %s%s", cleanTitle, cleanEp, ext)
-	outPath := filepath.Join(seriesDir, filename)
-	// If a non-empty file already exists with this exact name, generate a unique filename to avoid clobbering
-	if fi, err := os.Stat(outPath); err == nil && fi.Size() > 0 {
-		outPath = EnsureUniqueFilePath(outPath)
-		filename = filepath.Base(outPath)
-	}
-	relPath := filepath.ToSlash(filepath.Join(cleanUser, cleanTitle, filename))
-	tempDir := filepath.Join(settings.DownloadDir, ".temp", taskID)
-
-	task := &model.DownloadTask{
-		ID:           taskID,
-		UserID:       userID,
-		Username:     username,
-		Title:        title,
-		Episode:      episode,
-		SourceName:   sourceName,
-		SourceURL:    sourceURL,
-		FilePath:     outPath,
-		RelativePath: relPath,
-		TempDir:      tempDir,
-		Status:       model.StatusPending,
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
-	}
-
-	if err := m.db.SaveTask(task); err != nil {
-		return nil, err
-	}
-
-	m.TriggerSchedule()
-	return task, nil
+	return tasks[0], nil
 }
 
 // CreateTasksBatch creates and queues multiple download tasks in an atomic SQLite transaction
@@ -98,6 +38,9 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		return nil, nil
 	}
 
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+
 	settings, err := m.db.GetSettings()
 	if err != nil {
 		return nil, err
@@ -120,8 +63,13 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		cleanUser = "default"
 	}
 
-	seriesDir := filepath.Join(settings.DownloadDir, cleanUser, cleanTitle)
-	_ = os.MkdirAll(seriesDir, 0755)
+	seriesDir, err := filepath.Abs(filepath.Join(settings.DownloadDir, cleanUser, cleanTitle))
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(seriesDir, 0755); err != nil {
+		return nil, err
+	}
 
 	customBatchID = strings.TrimSpace(customBatchID)
 	shouldAutoMerge := (autoMerge && len(episodes) >= 2) || (autoMerge && customBatchID != "")
@@ -137,8 +85,12 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 	now := time.Now()
 	var tasks []*model.DownloadTask
 	var newTasks []*model.DownloadTask
+	var reusedIDs []string
 
-	allocatedBatchPaths := make(map[string]bool)
+	reserved, err := seriesOutputStems(m.db, seriesDir, filepath.ToSlash(filepath.Join(cleanUser, cleanTitle)))
+	if err != nil {
+		return nil, err
+	}
 	seenBatchEpisodes := make(map[string]*model.DownloadTask)
 
 	for idx, ep := range episodes {
@@ -154,17 +106,14 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		}
 
 		// Deduplicate: if an active task (pending, downloading, merging) already exists for this episode, reuse it
-		if existing, _ := m.db.GetActiveTaskByUserTitleEpisode(userID, title, ep.Name); existing != nil {
+		existing, err := m.db.GetActiveTaskByUserTitleEpisode(userID, title, cleanEpName)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if existing != nil {
 			if batchID != "" && existing.AutoMergeBatchID != batchID {
 				existing.AutoMergeBatchID = batchID
-				m.saveTask(existing)
-				m.mu.Lock()
-				if at, running := m.activeTasks[existing.ID]; running && at.task != nil {
-					at.mu.Lock()
-					at.task.AutoMergeBatchID = batchID
-					at.mu.Unlock()
-				}
-				m.mu.Unlock()
+				reusedIDs = append(reusedIDs, existing.ID)
 			}
 			seenBatchEpisodes[cleanEpName] = existing
 			tasks = append(tasks, existing)
@@ -178,28 +127,8 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		}
 		ext := detectVideoExtension(ep.URL)
 		filename := fmt.Sprintf("%s - %s%s", cleanTitle, cleanEp, ext)
-		outPath := filepath.Join(seriesDir, filename)
-		if fi, err := os.Stat(outPath); (err == nil && fi.Size() > 0) || allocatedBatchPaths[outPath] {
-			dir := filepath.Dir(outPath)
-			ext := filepath.Ext(outPath)
-			base := strings.TrimSuffix(filepath.Base(outPath), ext)
-			counter := 1
-			for {
-				candidate := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, counter, ext))
-				cFi, cErr := os.Stat(candidate)
-				if (os.IsNotExist(cErr) || (cErr == nil && cFi.Size() == 0)) && !allocatedBatchPaths[candidate] {
-					outPath = candidate
-					break
-				}
-				counter++
-				if counter > 999 {
-					outPath = candidate
-					break
-				}
-			}
-			filename = filepath.Base(outPath)
-		}
-		allocatedBatchPaths[outPath] = true
+		outPath := allocateOutputPath(filepath.Join(seriesDir, filename), reserved)
+		filename = filepath.Base(outPath)
 		relPath := filepath.ToSlash(filepath.Join(cleanUser, cleanTitle, filename))
 		tempDir := filepath.Join(settings.DownloadDir, ".temp", taskID)
 
@@ -209,7 +138,7 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 			UserID:           userID,
 			Username:         username,
 			Title:            title,
-			Episode:          ep.Name,
+			Episode:          cleanEpName,
 			SourceName:       sourceName,
 			SourceURL:        ep.URL,
 			FilePath:         outPath,
@@ -225,10 +154,22 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		newTasks = append(newTasks, t)
 	}
 
-	if len(newTasks) > 0 {
-		if err := m.db.BatchSaveTasks(newTasks); err != nil {
-			return nil, err
+	if err := m.db.SaveDownloadBatch(newTasks, reusedIDs, batchID); err != nil {
+		return nil, err
+	}
+	if len(reusedIDs) > 0 {
+		m.mu.Lock()
+		for _, id := range reusedIDs {
+			if at := m.activeTasks[id]; at != nil {
+				at.mu.Lock()
+				at.task.AutoMergeBatchID = batchID
+				at.mu.Unlock()
+			}
 		}
+		m.mu.Unlock()
+		m.scheduleAutoMerge(batchID, userID, username, title)
+	}
+	if len(newTasks) > 0 {
 		m.TriggerSchedule()
 	}
 

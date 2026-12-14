@@ -26,7 +26,7 @@ jobs:
           version: v2.15.0
           working-directory: backend
       - name: go test
-        run: go test ./...
+        run: go test -race ./...
 
   frontend:
     name: Frontend (typecheck + build)
@@ -43,6 +43,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Audit dependencies
+        run: npm audit --audit-level=moderate
       - name: Lint
         run: npm run lint
       - name: Typecheck

@@ -4,7 +4,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -34,47 +33,51 @@ func (m *Manager) BatchResume(taskIDs []string) int {
 
 // BatchDelete cancels and deletes multiple tasks in a single database transaction with aggregated file cleanup
 func (m *Manager) BatchDelete(taskIDs []string, deleteFile bool) int {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	if len(taskIDs) == 0 {
 		return 0
 	}
 
 	// 1. Cancel active running tasks and clear retries under manager lock
 	m.mu.Lock()
-	cancelled := make([]*activeTask, 0, len(taskIDs))
 	for _, id := range taskIDs {
 		m.deletedTasks[id] = struct{}{}
 		if at, running := m.activeTasks[id]; running {
 			at.cancel()
-			delete(m.activeTasks, id)
-			cancelled = append(cancelled, at)
 		}
 		delete(m.autoRetryCounts, id)
 		delete(m.retryWaitUntil, id)
 	}
 	m.mu.Unlock()
 
-	// 1b. Wait for cancelled workers to unwind before touching the filesystem.
-	// Background workers (segment pool / ffmpeg merge) may still hold handles on the
-	// temp dir and output file, which makes os.Remove fail on Windows and lets a
-	// finishing worker recreate .part files right after the cleanup below.
-	for _, at := range cancelled {
-		if at == nil || at.done == nil {
-			continue
-		}
-		select {
-		case <-at.done:
-		case <-time.After(2 * time.Second):
-			slog.Warn("BatchDelete: worker still running after 2s, continuing with cleanup")
-		}
-	}
-
+	requestedIDs := taskIDs
 	defer func() {
 		m.mu.Lock()
-		for _, id := range taskIDs {
+		for _, id := range requestedIDs {
 			delete(m.deletedTasks, id)
 		}
 		m.mu.Unlock()
 	}()
+	// A worker that has not stopped still owns its files. Leave that task intact
+	// and exclude it from the atomic delete rather than racing its open handles.
+	readyIDs := make([]string, 0, len(taskIDs))
+	seen := make(map[string]bool, len(taskIDs))
+	for _, id := range taskIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if err := m.stopTaskWorker(id); err != nil {
+			slog.Warn("batch delete skipped a worker that is still stopping", "task_id", id, "error", err)
+			continue
+		}
+		readyIDs = append(readyIDs, id)
+	}
+	taskIDs = readyIDs
+	if len(taskIDs) == 0 {
+		return 0
+	}
 
 	// 2. Collect tasks, clean up temp directories and media files
 	settings, _ := m.db.GetSettings()
@@ -103,17 +106,10 @@ func (m *Manager) BatchDelete(taskIDs []string, deleteFile bool) int {
 			targetPath := task.FilePath
 			if targetPath == "" && task.RelativePath != "" && settings.DownloadDir != "" {
 				targetPath = filepath.Join(settings.DownloadDir, task.RelativePath)
-			} else if targetPath != "" && !filepath.IsAbs(targetPath) && settings.DownloadDir != "" {
-				targetPath = filepath.Join(settings.DownloadDir, targetPath)
 			}
 			if targetPath != "" {
 				_ = os.Remove(targetPath)
 				_ = os.Remove(targetPath + ".part")
-				baseWithoutExt := strings.TrimSuffix(targetPath, filepath.Ext(targetPath))
-				for _, ext := range []string{".ts", ".mp4", ".mkv", ".webm", ".mov", ".flv", ".avi", ".m4v"} {
-					_ = os.Remove(baseWithoutExt + ext)
-					_ = os.Remove(baseWithoutExt + ext + ".part")
-				}
 
 				parentDir := filepath.Dir(targetPath)
 				if parentDir != "" {
@@ -178,7 +174,7 @@ func (m *Manager) Shutdown() {
 		m.retryTimer.Stop()
 		m.retryTimer = nil
 	}
-	var tasksToSave []*model.DownloadTask
+	var tasksToSave []*activeTask
 	for _, at := range m.activeTasks {
 		at.mu.Lock()
 		if at.task != nil && (at.task.SourceName == "本地合并" || at.task.SourceURL == "" || at.task.Status == model.StatusMerging) {
@@ -190,7 +186,7 @@ func (m *Manager) Shutdown() {
 		}
 		at.mu.Unlock()
 		at.cancel()
-		tasksToSave = append(tasksToSave, at.task)
+		tasksToSave = append(tasksToSave, at)
 	}
 	m.mu.Unlock()
 
@@ -218,7 +214,10 @@ func (m *Manager) Shutdown() {
 		slog.Warn("shutdown timed out waiting for background workers")
 	}
 
-	for _, t := range tasksToSave {
-		m.saveTask(t)
+	for _, at := range tasksToSave {
+		at.mu.Lock()
+		snapshot := *at.task
+		at.mu.Unlock()
+		m.saveTask(&snapshot)
 	}
 }

@@ -4,6 +4,7 @@ export interface SSEOptions {
   baseUrl: string;
   getAuthHeaders: () => Record<string, string>;
   checkAuthError: (res: Response, json: { code?: number; message?: string }) => void;
+  fetch?: typeof fetch;
 }
 
 export const SSE_RECONNECT_BASE_MS = 2000;
@@ -17,13 +18,14 @@ export function sseReconnectDelayMs(attempt: number, random: () => number = Math
   const exp = Math.min(Math.max(attempt, 0), 5);
   const base = Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_BASE_MS * 2 ** exp);
   const jitter = base * 0.2 * random();
-  return Math.round(base + jitter);
+  return Math.min(SSE_RECONNECT_MAX_MS, Math.round(base + jitter));
 }
 
 export class SSEClientManager {
   private readonly baseUrl: string;
   private readonly getAuthHeaders: SSEOptions['getAuthHeaders'];
   private readonly checkAuthError: SSEOptions['checkAuthError'];
+  private readonly fetch: typeof fetch;
 
   private eventSource: EventSource | null = null;
   private listeners: Set<(event: DownloadEvent) => void> = new Set();
@@ -32,6 +34,8 @@ export class SSEClientManager {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private connecting = false;
+  private connectionGeneration = 0;
+  private ticketAbort: AbortController | null = null;
   // Tracks whether this manager has ever successfully connected. On every subsequent
   // (re)open we notify the app so it can re-fetch task state missed while offline.
   private hasOpenedOnce = false;
@@ -40,6 +44,7 @@ export class SSEClientManager {
     this.baseUrl = opts.baseUrl;
     this.getAuthHeaders = opts.getAuthHeaders;
     this.checkAuthError = opts.checkAuthError;
+    this.fetch = opts.fetch ?? ((...args) => fetch(...args));
   }
 
   public subscribe(listener: (event: DownloadEvent) => void): () => void {
@@ -107,24 +112,32 @@ export class SSEClientManager {
     }
 
     this.connecting = true;
+    const generation = this.connectionGeneration;
+    const abort = new AbortController();
+    this.ticketAbort = abort;
     let ticket: string | null = null;
     try {
-      const res = await fetch(`${this.baseUrl}/download/events-ticket`, {
+      const res = await this.fetch(`${this.baseUrl}/download/events-ticket`, {
         method: 'POST',
         headers: this.getAuthHeaders(),
+        signal: abort.signal,
       });
       const json = await res.json().catch(() => ({}));
       if (res.ok && json.code === 200 && json.data && json.data.ticket) {
         ticket = json.data.ticket as string;
-      } else if (res.status === 401) {
+      } else if (res.status === 401 && generation === this.connectionGeneration) {
         this.checkAuthError(res, json);
       }
     } catch (_) {
       ticket = null;
     } finally {
-      this.connecting = false;
+      if (generation === this.connectionGeneration) {
+        this.connecting = false;
+        this.ticketAbort = null;
+      }
     }
 
+    if (generation !== this.connectionGeneration) return;
     if (this.listeners.size === 0) return;
     if (localStorage.getItem('zy_auth_token') !== token) {
       this.closeConnection();
@@ -140,9 +153,11 @@ export class SSEClientManager {
     const url = `${this.baseUrl}/download/events?ticket=${encodeURIComponent(ticket)}`;
 
     try {
-      this.eventSource = new EventSource(url);
+      const source = new EventSource(url);
+      this.eventSource = source;
 
-      this.eventSource.onopen = () => {
+      source.onopen = () => {
+        if (this.eventSource !== source) return;
         this.reconnectAttempts = 0;
         if (this.hasOpenedOnce && typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('zy_sse_reconnected'));
@@ -150,7 +165,8 @@ export class SSEClientManager {
         this.hasOpenedOnce = true;
       };
 
-      this.eventSource.addEventListener('download_progress', (e: MessageEvent) => {
+      source.addEventListener('download_progress', (e: MessageEvent) => {
+        if (this.eventSource !== source) return;
         try {
           const data: DownloadEvent = JSON.parse(e.data);
           this.listeners.forEach((listener) => {
@@ -165,27 +181,30 @@ export class SSEClientManager {
         }
       });
 
-      this.eventSource.onerror = () => {
+      source.onerror = () => {
+        if (this.eventSource !== source) return;
+        // Tickets are single-use. Native EventSource retries reuse the old URL,
+        // so every failed stream needs a fresh ticket via our bounded backoff.
+        this.closeConnection();
+        this.scheduleReconnect();
+        const probeGeneration = this.connectionGeneration;
         const now = Date.now();
         if (now - this.lastProbeTime > 5000) {
           this.lastProbeTime = now;
           const curToken = localStorage.getItem('zy_auth_token');
           if (curToken) {
-            fetch(`${this.baseUrl}/auth/me`, { headers: this.getAuthHeaders() })
+            this.fetch(`${this.baseUrl}/auth/me`, { headers: this.getAuthHeaders() })
               .then(async (res) => {
-                if (res.status === 401) {
+                if (res.status === 401 && probeGeneration === this.connectionGeneration &&
+                    localStorage.getItem('zy_auth_token') === curToken) {
                   const json = await res.json().catch(() => ({}));
+                  if (probeGeneration !== this.connectionGeneration || localStorage.getItem('zy_auth_token') !== curToken) return;
                   this.checkAuthError(res, json);
                   this.closeConnection();
                 }
               })
               .catch(() => {});
           }
-        }
-
-        if (this.eventSource && this.eventSource.readyState === EventSource.CLOSED) {
-          this.closeConnection();
-          this.scheduleReconnect();
         }
       };
     } catch (err) {
@@ -197,6 +216,11 @@ export class SSEClientManager {
   }
 
   private closeConnection(): void {
+    this.connectionGeneration += 1;
+    this.ticketAbort?.abort();
+    this.ticketAbort = null;
+    this.connecting = false;
+    this.currentToken = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -204,7 +228,6 @@ export class SSEClientManager {
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
-      this.currentToken = null;
     }
   }
 }
@@ -214,7 +237,7 @@ export function createSSEManager(opts: SSEOptions): SSEClientManager {
   const manager = new SSEClientManager(opts);
   if (typeof window !== 'undefined') {
     window.addEventListener('storage', (e) => {
-      if (e.key === 'zy_auth_token') {
+      if (e.key === 'zy_auth_token' || e.key === null) {
         manager.refreshTokenConnection();
       }
     });

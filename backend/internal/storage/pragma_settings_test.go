@@ -85,7 +85,10 @@ func TestSettingsReadFailureIsNotCached(t *testing.T) {
 		t.Fatalf("close underlying DB failed: %v", err)
 	}
 
-	fallback, _ := db.GetSettings()
+	fallback, err := db.GetSettings()
+	if err == nil {
+		t.Fatal("settings read failure was reported as success")
+	}
 	if fallback.JWTSecret == "" {
 		t.Fatalf("expected a per-process fallback JWT secret on read failure")
 	}

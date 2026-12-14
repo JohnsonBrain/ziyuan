@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -117,9 +119,11 @@ func RequireAuth(db *storage.DB, requiredRole model.UserRole) gin.HandlerFunc {
 			return
 		}
 
-		settings, _ := db.GetSettings()
-		// When the settings row cannot be read the per-process random fallback is used,
-		// so every existing token is rejected instead of being forgeable with a constant.
+		settings, err := db.GetSettings()
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"code": 503, "message": "暂时无法验证登录状态"})
+			return
+		}
 		secret := ResolveSecret(settings.JWTSecret)
 
 		claims, err := ParseToken(token, secret)
@@ -133,6 +137,10 @@ func RequireAuth(db *storage.DB, requiredRole model.UserRole) gin.HandlerFunc {
 
 		// Verify user status via cached DB access to reduce SQLite lock contention
 		user, err := GetCachedUser(db, claims.UserID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"code": 503, "message": "暂时无法验证登录状态"})
+			return
+		}
 		if err != nil || user == nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"code":    401,

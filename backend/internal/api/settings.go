@@ -47,7 +47,11 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
-	current, _ := h.db.GetSettings()
+	current, err := h.db.GetSettings()
+	if err != nil {
+		internalError(c, "读取系统设置", err)
+		return
+	}
 	if req.JWTSecret == "" || req.JWTSecret == "******" {
 		req.JWTSecret = current.JWTSecret
 	}

@@ -13,17 +13,8 @@ import (
 
 func (m *Manager) runMergeJob(ctx context.Context, at *activeTask, ffmpegPath, tempConcatDir, outputPath string, totalBytes int64) {
 	task := at.task
+	defer m.finishDownloadTask(at)
 	defer func() {
-		defer func() {
-			if at != nil && at.done != nil {
-				select {
-				case <-at.done:
-				default:
-					close(at.done)
-				}
-			}
-		}()
-
 		_ = os.RemoveAll(tempConcatDir)
 		at.mu.Lock()
 		isCompleted := (task.Status == model.StatusCompleted)
@@ -31,44 +22,6 @@ func (m *Manager) runMergeJob(ctx context.Context, at *activeTask, ffmpegPath, t
 		if !isCompleted {
 			_ = os.Remove(outputPath)
 		}
-		m.mu.Lock()
-		delete(m.activeTasks, task.ID)
-		_, isDeleted := m.deletedTasks[task.ID]
-		m.mu.Unlock()
-
-		if isDeleted {
-			m.TriggerSchedule()
-			return
-		}
-
-		// Guard: If task was cancelled and deleted from database, do not re-insert or broadcast
-		existing, _ := m.db.GetTaskByID(task.ID)
-		if existing == nil {
-			m.TriggerSchedule()
-			return
-		}
-		if existing.Status == model.StatusPending && (task.Status == model.StatusPaused || task.Status == model.StatusFailed) {
-			m.TriggerSchedule()
-			return
-		}
-
-		at.mu.Lock()
-		m.saveTask(task)
-		event := model.DownloadEvent{
-			TaskID:             task.ID,
-			UserID:             task.UserID,
-			Title:              task.Title,
-			Episode:            task.Episode,
-			Status:             task.Status,
-			Progress:           task.Progress,
-			DownloadedSegments: task.DownloadedSegments,
-			TotalSegments:      task.TotalSegments,
-			TotalBytes:         task.TotalBytes,
-			ErrorMsg:           task.ErrorMsg,
-		}
-		at.mu.Unlock()
-		m.broadcast(event)
-		m.TriggerSchedule()
 	}()
 
 	setFailed := func(msg string) {

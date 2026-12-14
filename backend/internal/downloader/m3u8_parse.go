@@ -11,6 +11,7 @@ import (
 
 func extractHighestVariantWithAudio(baseURL *url.URL, content string) (string, string, error) {
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 64*1024), maxPlaylistBytes+1)
 	var candidate string
 	var candidateAudioGroup string
 	var maxBandwidth int64
@@ -42,6 +43,9 @@ func extractHighestVariantWithAudio(baseURL *url.URL, content string) (string, s
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return "", "", fmt.Errorf("scan master playlist: %w", err)
+	}
 
 	if candidate == "" {
 		return "", "", fmt.Errorf("no valid stream variant found in master playlist")
@@ -52,6 +56,7 @@ func extractHighestVariantWithAudio(baseURL *url.URL, content string) (string, s
 // extractAudioVariant parses RFC 8216 #EXT-X-MEDIA:TYPE=AUDIO tags to find the matching audio stream playlist URI
 func extractAudioVariant(baseURL *url.URL, content string, audioGroupID string) string {
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 64*1024), maxPlaylistBytes+1)
 	var defaultCandidate string
 	var firstCandidate string
 
@@ -68,7 +73,7 @@ func extractAudioVariant(baseURL *url.URL, content string, audioGroupID string) 
 				groupID := attrs["GROUP-ID"]
 
 				// If specific audio group is requested, check if matches
-				if audioGroupID != "" && groupID != "" && groupID != audioGroupID {
+				if audioGroupID != "" && groupID != audioGroupID {
 					continue
 				}
 
@@ -153,29 +158,43 @@ func parseHLSAttributes(line string) map[string]string {
 	return attrs
 }
 
-func parseKeyLine(line string, baseURL *url.URL) (keyURL string, iv []byte) {
+func parseKeyLine(line string, baseURL *url.URL) (keyURL string, iv []byte, err error) {
 	attrs := parseHLSAttributes(line)
-	if strings.ToUpper(attrs["METHOD"]) == "NONE" {
-		return "", nil
+	switch strings.ToUpper(attrs["METHOD"]) {
+	case "NONE":
+		return "", nil, nil
+	case "AES-128":
+	default:
+		return "", nil, fmt.Errorf("unsupported HLS encryption method %q", attrs["METHOD"])
 	}
-	if uri, ok := attrs["URI"]; ok && uri != "" {
-		keyURL = resolveURL(baseURL, uri)
+	if format := attrs["KEYFORMAT"]; format != "" && !strings.EqualFold(format, "identity") {
+		return "", nil, fmt.Errorf("unsupported HLS encryption key format %q", format)
 	}
-	if hexIV, ok := attrs["IV"]; ok && hexIV != "" {
+	uri := attrs["URI"]
+	if uri == "" {
+		return "", nil, fmt.Errorf("AES-128 encryption key is missing its URI")
+	}
+	keyURL = resolveURL(baseURL, uri)
+	if hexIV, ok := attrs["IV"]; ok {
 		hexIV = strings.TrimPrefix(hexIV, "0x")
 		hexIV = strings.TrimPrefix(hexIV, "0X")
+		if hexIV == "" {
+			return "", nil, fmt.Errorf("empty AES-128 IV")
+		}
 		// RFC 8216 Section 5.2: The value of the IV attribute is a hexadecimal-integer.
 		// It MUST be padded to the left with zeros to 32 hexadecimal characters (16 octets) if necessary.
 		if len(hexIV) < 32 {
 			hexIV = strings.Repeat("0", 32-len(hexIV)) + hexIV
 		} else if len(hexIV) > 32 {
-			hexIV = hexIV[len(hexIV)-32:]
+			return "", nil, fmt.Errorf("AES-128 IV exceeds 128 bits")
 		}
-		if decoded, err := hex.DecodeString(hexIV); err == nil && len(decoded) == aes.BlockSize {
-			iv = decoded
+		decoded, err := hex.DecodeString(hexIV)
+		if err != nil || len(decoded) != aes.BlockSize {
+			return "", nil, fmt.Errorf("invalid AES-128 IV %q", attrs["IV"])
 		}
+		iv = decoded
 	}
-	return keyURL, iv
+	return keyURL, iv, nil
 }
 
 func parseMapLine(line string, baseURL *url.URL) string {
@@ -193,7 +212,7 @@ func resolveURL(base *url.URL, relative string) string {
 	}
 	resolved := base.ResolveReference(u)
 	// Preserve CDN authentication and expiry tokens on relative segments
-	if resolved.RawQuery == "" && base.RawQuery != "" && !u.IsAbs() {
+	if resolved.RawQuery == "" && base.RawQuery != "" && !u.IsAbs() && u.Host == "" && !u.ForceQuery {
 		resolved.RawQuery = base.RawQuery
 	}
 	return resolved.String()

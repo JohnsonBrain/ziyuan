@@ -13,6 +13,8 @@ import (
 // preserving the task ID, file paths, and crucially the AutoMergeBatchID so full-series auto merge
 // does not lose this episode.
 func (m *Manager) SwitchTaskSource(taskID string, newSourceName string, newSourceURL string) (*model.DownloadTask, error) {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	newSourceName = strings.TrimSpace(newSourceName)
 	newSourceURL = strings.TrimSpace(newSourceURL)
 	if newSourceName == "" || newSourceURL == "" {
@@ -27,35 +29,36 @@ func (m *Manager) SwitchTaskSource(taskID string, newSourceName string, newSourc
 		return nil, fmt.Errorf("全集合并任务不支持换源重试")
 	}
 
-	// 1. Cancel and unregister running active task worker
-	m.mu.Lock()
-	at, running := m.activeTasks[taskID]
-	if running {
-		at.cancel()
-		delete(m.activeTasks, taskID)
+	// Stop the old writer before changing its source or cleaning up its files.
+	if err := m.stopTaskWorker(taskID); err != nil {
+		return nil, err
 	}
+	task, err = m.db.GetTaskByID(taskID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
 	delete(m.autoRetryCounts, taskID)
 	delete(m.retryWaitUntil, taskID)
 	m.mu.Unlock()
 
-	if running && at != nil && at.done != nil {
-		select {
-		case <-at.done:
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-
 	// 2. Clean up temporary directory and partial file from previous source to prevent segment mixing
 	if task.TempDir != "" {
-		_ = os.RemoveAll(task.TempDir)
+		if err := os.RemoveAll(task.TempDir); err != nil {
+			return nil, err
+		}
 	}
 	settings, _ := m.db.GetSettings()
 	if settings.DownloadDir != "" {
 		standardTemp := filepath.Join(settings.DownloadDir, ".temp", taskID)
-		_ = os.RemoveAll(standardTemp)
+		if err := os.RemoveAll(standardTemp); err != nil {
+			return nil, err
+		}
 	}
 	if task.FilePath != "" {
-		_ = os.Remove(task.FilePath + ".part")
+		if err := os.Remove(task.FilePath + ".part"); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 
 	// 3. Update task metadata in-place while keeping taskID and AutoMergeBatchID intact

@@ -65,6 +65,32 @@ func TestParseMapLine(t *testing.T) {
 	}
 }
 
+func TestParseKeyLineRejectsUnsupportedEncryption(t *testing.T) {
+	base := mustParseURL(t, "https://cdn.example.com/hls/index.m3u8")
+	for _, line := range []string{
+		`#EXT-X-KEY:METHOD=SAMPLE-AES,URI="key.bin"`,
+		`#EXT-X-KEY:METHOD=AES-128,KEYFORMAT="com.example.drm",URI="key.bin"`,
+		`#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x1234567890123456789012345678901234`,
+		`#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=not-hex`,
+		`#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x`,
+		`#EXT-X-KEY:METHOD=AES-128`,
+	} {
+		if _, _, err := parseKeyLine(line, base); err == nil {
+			t.Errorf("parseKeyLine(%q) accepted unsupported or invalid encryption", line)
+		}
+	}
+	if key, iv, err := parseKeyLine(`#EXT-X-KEY:METHOD=NONE`, base); err != nil || key != "" || iv != nil {
+		t.Fatalf("METHOD=NONE returned key=%q IV=%x err=%v", key, iv, err)
+	}
+}
+
+func TestPlaylistQueryStaysOnItsOrigin(t *testing.T) {
+	base := mustParseURL(t, "https://cdn.example/show/index.m3u8?token=local")
+	if got := resolveURL(base, "//audio.example/track"); got != "https://audio.example/track" {
+		t.Fatalf("unexpected cross-origin URL %q", got)
+	}
+}
+
 func TestIsAdSegmentURL(t *testing.T) {
 	adURLs := []string{
 		"https://ad.example.com/seg1.ts",

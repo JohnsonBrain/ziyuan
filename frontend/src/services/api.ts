@@ -19,6 +19,7 @@ import {
 } from '../types';
 
 import { createSSEManager } from './sseClient';
+import { authFetch, checkAuthError } from './authTransport';
 
 const BASE_URL = '/api';
 
@@ -33,59 +34,12 @@ export const getAuthHeaders = (): Record<string, string> => {
   return headers;
 };
 
-// Remembers which session token a response was produced for. A 401 that arrives after
-// the fetch interceptor already stored a refreshed token says nothing about the current
-// session; treating it as an expiry popped the login modal for users who were still
-// logged in.
-const responseTokens = new WeakMap<Response, string | null>();
-
-const checkAuthError = (res: Response, json: { code?: number; message?: string }) => {
-  if (res.status === 401 || (json && json.code === 401)) {
-    // Only dispatch zy_auth_unauthorized if the user actually had a stored token that was rejected,
-    // avoiding popping up expired login modal on unauthenticated guest visits.
-    const token = typeof window !== 'undefined' ? localStorage.getItem('zy_auth_token') : null;
-    if (token) {
-      const sentToken = responseTokens.get(res);
-      if (sentToken !== undefined && sentToken !== token) {
-        return;
-      }
-      window.dispatchEvent(
-        new CustomEvent('zy_auth_unauthorized', {
-          detail: { message: json?.message || '登录已失效，请重新登录' },
-        })
-      );
-    }
-  }
-};
-
-// Intercept global fetch responses to seamlessly refresh JWT tokens on sliding window expiration
-if (typeof window !== 'undefined') {
-  const originalFetch = window.fetch;
-  window.fetch = async (...args) => {
-    const sentToken = localStorage.getItem('zy_auth_token');
-    const res = await originalFetch(...args);
-    try {
-      responseTokens.set(res, sentToken);
-      const refreshedToken = res.headers.get('x-refresh-token') || res.headers.get('X-Refresh-Token');
-      if (refreshedToken) {
-        const curToken = localStorage.getItem('zy_auth_token');
-        if (refreshedToken !== curToken) {
-          localStorage.setItem('zy_auth_token', refreshedToken);
-          window.dispatchEvent(new CustomEvent('zy_auth_changed'));
-        }
-      }
-    } catch (_) {}
-    return res;
-  };
-}
-
-
-const sseManager = createSSEManager({ baseUrl: BASE_URL, getAuthHeaders, checkAuthError });
+const sseManager = createSSEManager({ baseUrl: BASE_URL, getAuthHeaders, checkAuthError, fetch: authFetch });
 
 // Unified JSON request helper: attaches auth headers, parses the envelope and
 // normalizes 401 handling, so individual endpoints only describe their payload.
 async function request<T>(path: string, init: RequestInit = {}, fallbackError = '请求失败'): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await authFetch(`${BASE_URL}${path}`, {
     ...init,
     headers: { ...getAuthHeaders(), ...(init.headers as Record<string, string> | undefined) },
   });
@@ -185,7 +139,7 @@ export const api = {
       params.set('sources', options.sourceIds.join(','));
     }
 
-    const res = await fetch(`${BASE_URL}/search/stream?${params.toString()}`, {
+    const res = await authFetch(`${BASE_URL}/search/stream?${params.toString()}`, {
       headers: {
         Accept: 'text/event-stream',
       },
@@ -289,7 +243,7 @@ export const api = {
 
       for (let i = 0; i < episodes.length; i += chunkSize) {
         const chunk = episodes.slice(i, i + chunkSize);
-        const res = await fetch(`${BASE_URL}/download/tasks`, {
+        const res = await authFetch(`${BASE_URL}/download/tasks`, {
           method: 'POST',
           headers: getAuthHeaders(),
           body: JSON.stringify({
@@ -312,7 +266,7 @@ export const api = {
       return allResults;
     }
 
-    const res = await fetch(`${BASE_URL}/download/tasks`, {
+    const res = await authFetch(`${BASE_URL}/download/tasks`, {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify({ title, sourceName, episodes, autoMerge: Boolean(autoMerge) }),
@@ -327,7 +281,7 @@ export const api = {
 
   async getDownloadTasks(userId?: string): Promise<DownloadTask[]> {
     const url = userId ? `${BASE_URL}/download/tasks?user_id=${encodeURIComponent(userId)}` : `${BASE_URL}/download/tasks`;
-    const res = await fetch(url, {
+    const res = await authFetch(url, {
       headers: getAuthHeaders(),
     });
     const json = await res.json().catch(() => ({}));
@@ -368,7 +322,7 @@ export const api = {
     if (options.userId) params.set('user_id', options.userId);
     if (options.kw) params.set('kw', options.kw);
 
-    const res = await fetch(`${BASE_URL}/download/tasks?${params.toString()}`, {
+    const res = await authFetch(`${BASE_URL}/download/tasks?${params.toString()}`, {
       headers: getAuthHeaders(),
     });
     const json = await res.json().catch(() => ({}));
@@ -580,7 +534,7 @@ export const api = {
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
     }
-    const res = await fetch(`${BASE_URL}/admin/backup`, {
+    const res = await authFetch(`${BASE_URL}/admin/backup`, {
       headers,
     });
     if (!res.ok) {
@@ -614,7 +568,7 @@ export const api = {
   },
 
   async deleteWatchHistory(id: string): Promise<void> {
-    const res = await fetch(`${BASE_URL}/history/${id}`, {
+    const res = await authFetch(`${BASE_URL}/history/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: getAuthHeaders(),
     });

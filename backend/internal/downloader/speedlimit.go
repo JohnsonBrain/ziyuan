@@ -102,7 +102,7 @@ type ThrottledReader struct {
 }
 
 func (tr *ThrottledReader) Read(p []byte) (int, error) {
-	if tr.limiter == nil || tr.limiter.bytesPerSec <= 0 {
+	if tr.limiter == nil {
 		return tr.r.Read(p)
 	}
 	// Pace in chunks of up to 64KB for fine-grained smoothing

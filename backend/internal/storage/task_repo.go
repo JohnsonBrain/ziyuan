@@ -79,6 +79,15 @@ func scanTaskRow(scanner interface{ Scan(...any) error }, downloadDir string) (*
 }
 
 func (s *DB) SaveTask(task *model.DownloadTask) error {
+	return s.saveTask(task, true)
+}
+
+// Worker snapshots may predate a reassignment or a successful auto-merge claim.
+func (s *DB) SaveTaskState(task *model.DownloadTask) error {
+	return s.saveTask(task, false)
+}
+
+func (s *DB) saveTask(task *model.DownloadTask, updateBatch bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -116,11 +125,11 @@ func (s *DB) SaveTask(task *model.DownloadTask) error {
 			speed_bytes_sec = excluded.speed_bytes_sec,
 			progress = excluded.progress,
 			error_msg = excluded.error_msg,
-			auto_merge_batch_id = CASE WHEN excluded.auto_merge_batch_id != '' THEN excluded.auto_merge_batch_id ELSE download_tasks.auto_merge_batch_id END,
+			auto_merge_batch_id = CASE WHEN ? AND excluded.auto_merge_batch_id != '' THEN excluded.auto_merge_batch_id ELSE download_tasks.auto_merge_batch_id END,
 			updated_at = excluded.updated_at
 	`, task.ID, task.UserID, task.Username, task.Title, task.Episode, task.SourceName, task.SourceURL, task.FilePath, task.RelativePath, task.TempDir,
 		task.Status, task.Priority, task.TotalSegments, task.DownloadedSegments, task.TotalBytes, task.SpeedBytesSec,
-		task.Progress, task.ErrorMsg, task.AutoMergeBatchID, task.CreatedAt, task.UpdatedAt)
+		task.Progress, task.ErrorMsg, task.AutoMergeBatchID, task.CreatedAt, task.UpdatedAt, updateBatch)
 	return err
 }
 

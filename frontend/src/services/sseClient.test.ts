@@ -84,6 +84,7 @@ describe('sseReconnectDelayMs', () => {
 
   it('caps at the maximum delay', () => {
     expect(sseReconnectDelayMs(20, () => 0)).toBe(SSE_RECONNECT_MAX_MS);
+    expect(sseReconnectDelayMs(20, () => 1)).toBe(SSE_RECONNECT_MAX_MS);
     expect(sseReconnectDelayMs(-1, () => 0)).toBe(SSE_RECONNECT_BASE_MS);
   });
 
@@ -129,7 +130,7 @@ describe('SSEClientManager', () => {
 
   it('reconnects with backoff, and online retries immediately', async () => {
     const manager = createSSEManager(opts);
-    manager.subscribe(() => {});
+    const unsubscribe = manager.subscribe(() => {});
 
     await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(1));
     const es = MockEventSource.instances[0];
@@ -148,5 +149,70 @@ describe('SSEClientManager', () => {
 
     await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(2));
     expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore);
+    unsubscribe();
+  });
+
+  it('closes the old stream when another tab clears storage', async () => {
+    const manager = createSSEManager(opts);
+    const unsubscribe = manager.subscribe(() => {});
+    await vi.waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    memoryStorage.clear();
+    window.dispatchEvent(new StorageEvent('storage', { key: null }));
+    expect(MockEventSource.instances[0].readyState).toBe(MockEventSource.CLOSED);
+    unsubscribe();
+  });
+
+  it('replaces a failed connection even while EventSource is retrying the consumed ticket', async () => {
+    const manager = new SSEClientManager(opts);
+    const unsubscribe = manager.subscribe(() => {});
+    await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    const source = MockEventSource.instances[0];
+    source.readyState = MockEventSource.CONNECTING;
+    source.onerror?.();
+    expect(source.readyState).toBe(MockEventSource.CLOSED);
+    manager.handleOnline();
+    await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(2));
+    unsubscribe();
+  });
+
+  it('does not let a delayed auth probe close the next account connection', async () => {
+    const manager = new SSEClientManager(opts);
+    const unsubscribe = manager.subscribe(() => {});
+    await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    let resolveProbe!: (value: unknown) => void;
+    fetchMock.mockReturnValueOnce(new Promise((resolve) => { resolveProbe = resolve; }));
+    const oldSource = MockEventSource.instances[0];
+    oldSource.readyState = MockEventSource.CLOSED;
+    oldSource.onerror?.();
+    memoryStorage.setItem('zy_auth_token', 'next-account');
+    manager.refreshTokenConnection();
+    await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(2));
+    const currentSource = MockEventSource.instances[1];
+    currentSource.readyState = MockEventSource.OPEN;
+    resolveProbe({ status: 401, json: async () => ({ code: 401 }) });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(currentSource.readyState).toBe(MockEventSource.OPEN);
+    unsubscribe();
+  });
+
+  it('retires an outstanding ticket request when its last listener unsubscribes', async () => {
+    let resolveTicket!: (value: unknown) => void;
+    fetchMock.mockReturnValueOnce(new Promise((resolve) => { resolveTicket = resolve; }));
+    const manager = new SSEClientManager(opts);
+    const oldListener = vi.fn();
+    const unsubscribe = manager.subscribe(oldListener);
+    unsubscribe();
+    const currentListener = vi.fn();
+    const unsubscribeCurrent = manager.subscribe(currentListener);
+    await vi.waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    const currentSource = MockEventSource.instances[0];
+    resolveTicket(ticketResponse('retired-ticket'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(MockEventSource.instances.length).toBe(1);
+    expect(currentSource.url).not.toContain('retired-ticket');
+    unsubscribeCurrent();
   });
 });

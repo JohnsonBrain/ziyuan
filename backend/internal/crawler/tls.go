@@ -40,23 +40,26 @@ type tlsFallbackTransport struct {
 	insecure *http.Transport
 	mu       sync.Mutex
 	allowed  map[string]struct{}
-	disabled bool
 }
 
-// NewTLSFallbackTransport wraps a certificate-verifying transport with an unverified
-// fallback that is only used for hosts whose certificate failed to validate. Set
-// DISABLE_TLS_FALLBACK=true to reject such hosts outright instead of downgrading.
+// NewTLSFallbackTransport wraps a certificate-verifying transport. Certificate
+// validation stays strict unless ALLOW_INSECURE_TLS=true is explicitly configured.
+// Operators may set DISABLE_TLS_FALLBACK=true to prohibit fallback even when enabled.
 func NewTLSFallbackTransport(strict, insecure *http.Transport) http.RoundTripper {
-	v := strings.TrimSpace(strings.ToLower(os.Getenv("DISABLE_TLS_FALLBACK")))
 	return &tlsFallbackTransport{
 		strict:   strict,
 		insecure: insecure,
 		allowed:  make(map[string]struct{}),
-		disabled: v == "true" || v == "1",
 	}
 }
 
 func (t *tlsFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	allowFallback := strings.TrimSpace(strings.ToLower(os.Getenv("ALLOW_INSECURE_TLS")))
+	disableFallback := strings.TrimSpace(strings.ToLower(os.Getenv("DISABLE_TLS_FALLBACK")))
+	if (allowFallback != "true" && allowFallback != "1") || disableFallback == "true" || disableFallback == "1" {
+		return t.strict.RoundTrip(req)
+	}
+
 	host := req.URL.Hostname()
 	t.mu.Lock()
 	_, ok := t.allowed[host]
@@ -66,7 +69,7 @@ func (t *tlsFallbackTransport) RoundTrip(req *http.Request) (*http.Response, err
 	}
 
 	resp, err := t.strict.RoundTrip(req)
-	if err == nil || !IsTLSCertificateError(err) || t.disabled {
+	if err == nil || !IsTLSCertificateError(err) {
 		return resp, err
 	}
 	// Only retry when the request body can be replayed (all download requests are GET).

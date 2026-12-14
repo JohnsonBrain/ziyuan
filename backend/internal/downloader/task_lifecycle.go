@@ -4,14 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"time"
 
 	"ziyuan-backend/internal/model"
 )
 
 // PauseTask pauses a running task
 func (m *Manager) PauseTask(taskID string) error {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	m.mu.Lock()
 	delete(m.retryWaitUntil, taskID)
 	at, running := m.activeTasks[taskID]
@@ -30,7 +30,9 @@ func (m *Manager) PauseTask(taskID string) error {
 			return nil
 		case model.StatusDownloading, model.StatusPending, model.StatusMerging:
 			task.Status = model.StatusPaused
-			m.saveTask(task)
+			if err := m.db.SaveTask(task); err != nil {
+				return err
+			}
 			m.broadcast(model.DownloadEvent{
 				TaskID:             task.ID,
 				UserID:             task.UserID,
@@ -73,6 +75,8 @@ func (m *Manager) PauseTask(taskID string) error {
 
 // RetryTask resets a failed or paused task to pending and re-queues it for download
 func (m *Manager) RetryTask(taskID string) error {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	task, err := m.db.GetTaskByID(taskID)
 	if err != nil {
 		return err
@@ -81,29 +85,26 @@ func (m *Manager) RetryTask(taskID string) error {
 		return fmt.Errorf("全集合并任务不能作为网络下载重试，请在已完成分集中重新发起合并")
 	}
 
-	// 1. Cancel and remove active running task if still hanging or active
-	m.mu.Lock()
-	at, running := m.activeTasks[taskID]
-	if running {
-		at.cancel()
-		delete(m.activeTasks, taskID)
+	if err := m.stopTaskWorker(taskID); err != nil {
+		return err
 	}
+	// Read the final persisted metrics after the old worker has finished.
+	task, err = m.db.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
 	// Reset auto-retry counter and backoff timer so manual retries receive fresh tolerance
 	delete(m.autoRetryCounts, taskID)
 	delete(m.retryWaitUntil, taskID)
 	m.mu.Unlock()
 
-	if running && at != nil && at.done != nil {
-		select {
-		case <-at.done:
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-
 	task.Status = model.StatusPending
 	task.ErrorMsg = ""
 	task.SpeedBytesSec = 0
-	m.saveTask(task)
+	if err := m.db.SaveTask(task); err != nil {
+		return err
+	}
 
 	// Broadcast reset event so frontend immediately updates badge/status
 	m.broadcast(model.DownloadEvent{
@@ -138,29 +139,22 @@ func (m *Manager) ResumeTask(taskID string) error {
 
 // SwitchTaskSource cleanly switches an existing task to a new source URL and restarts it in-place,
 func (m *Manager) DeleteTask(taskID string, deleteFile bool) error {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	m.mu.Lock()
 	m.deletedTasks[taskID] = struct{}{}
-	at, running := m.activeTasks[taskID]
-	if running {
-		at.cancel()
-		delete(m.activeTasks, taskID)
-	}
 	delete(m.autoRetryCounts, taskID)
 	delete(m.retryWaitUntil, taskID)
 	m.mu.Unlock()
-
-	if running && at != nil && at.done != nil {
-		select {
-		case <-at.done:
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
 
 	defer func() {
 		m.mu.Lock()
 		delete(m.deletedTasks, taskID)
 		m.mu.Unlock()
 	}()
+	if err := m.stopTaskWorker(taskID); err != nil {
+		return err
+	}
 
 	task, err := m.db.GetTaskByID(taskID)
 	if err == nil {
@@ -182,17 +176,10 @@ func (m *Manager) DeleteTask(taskID string, deleteFile bool) error {
 			targetPath := task.FilePath
 			if targetPath == "" && task.RelativePath != "" && settings.DownloadDir != "" {
 				targetPath = filepath.Join(settings.DownloadDir, task.RelativePath)
-			} else if targetPath != "" && !filepath.IsAbs(targetPath) && settings.DownloadDir != "" {
-				targetPath = filepath.Join(settings.DownloadDir, targetPath)
 			}
 			if targetPath != "" {
 				_ = os.Remove(targetPath)
 				_ = os.Remove(targetPath + ".part")
-				baseWithoutExt := strings.TrimSuffix(targetPath, filepath.Ext(targetPath))
-				for _, ext := range []string{".ts", ".mp4", ".mkv", ".webm", ".mov", ".flv", ".avi", ".m4v"} {
-					_ = os.Remove(baseWithoutExt + ext)
-					_ = os.Remove(baseWithoutExt + ext + ".part")
-				}
 
 				// Prune empty parent series directory if no other files remain
 				parentDir := filepath.Dir(targetPath)
@@ -220,6 +207,8 @@ func (m *Manager) DeleteTask(taskID string, deleteFile bool) error {
 
 // TopTask boosts task priority to highest, reactivates paused/failed tasks to pending, and immediately wakes scheduler
 func (m *Manager) TopTask(taskID string) error {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	maxPri, _ := m.db.GetMaxTaskPriority()
 	if err := m.db.SetTaskPriority(taskID, maxPri+10); err != nil {
 		return err

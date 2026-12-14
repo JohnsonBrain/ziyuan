@@ -220,7 +220,19 @@ func TestEnsureUniqueFilePath(t *testing.T) {
 	testFile := filepath.Join(tempDir, "video.mp4")
 
 	// 1. When file does not exist, should return same path
-	path1 := EnsureUniqueFilePath(testFile)
+	db, err := storage.InitDB(filepath.Join(t.TempDir(), "test.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	nextPath := func() string {
+		stems, err := seriesOutputStems(db, tempDir, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return allocateOutputPath(testFile, stems)
+	}
+	path1 := nextPath()
 	if path1 != testFile {
 		t.Fatalf("expected %s, got %s", testFile, path1)
 	}
@@ -229,7 +241,7 @@ func TestEnsureUniqueFilePath(t *testing.T) {
 	if err := os.WriteFile(testFile, []byte("dummy"), 0644); err != nil {
 		t.Fatalf("write file failed: %v", err)
 	}
-	path2 := EnsureUniqueFilePath(testFile)
+	path2 := nextPath()
 	expected2 := filepath.Join(tempDir, "video (1).mp4")
 	if path2 != expected2 {
 		t.Fatalf("expected %s, got %s", expected2, path2)
@@ -239,7 +251,7 @@ func TestEnsureUniqueFilePath(t *testing.T) {
 	if err := os.WriteFile(expected2, []byte("dummy2"), 0644); err != nil {
 		t.Fatalf("write file failed: %v", err)
 	}
-	path3 := EnsureUniqueFilePath(testFile)
+	path3 := nextPath()
 	expected3 := filepath.Join(tempDir, "video (2).mp4")
 	if path3 != expected3 {
 		t.Fatalf("expected %s, got %s", expected3, path3)
@@ -308,7 +320,7 @@ func TestNaturalSegmentSorting(t *testing.T) {
 
 	merger := NewMerger(false, "")
 	outPath := filepath.Join(outDir, "output.ts")
-	finalPath, err := merger.MergeSegments(segDir, outPath, len(segmentNames))
+	finalPath, err := merger.MergeSegments(context.Background(), segDir, outPath, len(segmentNames))
 	if err != nil {
 		t.Fatalf("MergeSegments failed: %v", err)
 	}
@@ -599,6 +611,88 @@ func TestDirectVideoDownloadRangeResumption(t *testing.T) {
 	t.Log("Successfully verified direct video HTTP Range resumption and atomic finalization")
 }
 
+func TestDirectVideoDownloadRejectsMismatchedResumeRange(t *testing.T) {
+	tests := []struct {
+		name         string
+		contentRange string
+	}{
+		{name: "wrong start offset", contentRange: "bytes 399-1023/1024"},
+		{name: "missing range", contentRange: ""},
+		{name: "invalid bounds", contentRange: "bytes 400-399/1024"},
+		{name: "invalid total", contentRange: "bytes 400-1023/1023"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dstPath := filepath.Join(dir, "episode.mp4")
+			partPath := dstPath + ".part"
+			originalPart := bytes.Repeat([]byte("a"), 400)
+			if err := os.WriteFile(partPath, originalPart, 0644); err != nil {
+				t.Fatalf("write .part: %v", err)
+			}
+
+			client := &http.Client{Transport: mockRoundTripper(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusPartialContent,
+					Body:          io.NopCloser(strings.NewReader("unexpected data")),
+					ContentLength: int64(len("unexpected data")),
+					Header:        http.Header{"Content-Range": []string{tt.contentRange}},
+				}, nil
+			})}
+
+			pool := &WorkerPool{client: client}
+			if err := pool.DownloadDirectFile(context.Background(), "https://cdn.example/episode.mp4", dstPath, nil); err == nil {
+				t.Fatal("expected mismatched Content-Range to be rejected")
+			}
+
+			gotPart, err := os.ReadFile(partPath)
+			if err != nil {
+				t.Fatalf("read preserved .part: %v", err)
+			}
+			if !bytes.Equal(gotPart, originalPart) {
+				t.Fatal("invalid range response modified the existing partial download")
+			}
+			if _, err := os.Stat(dstPath); !os.IsNotExist(err) {
+				t.Fatalf("invalid range response unexpectedly created destination: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseM3U8RejectsOversizedResponse(t *testing.T) {
+	client := &http.Client{Transport: mockRoundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(strings.Repeat("x", maxPlaylistBytes+1))),
+			Header:     make(http.Header),
+		}, nil
+	})}
+
+	if _, err := ParseM3U8(context.Background(), client, "https://cdn.example/playlist.m3u8"); err == nil || !strings.Contains(err.Error(), "maximum size") {
+		t.Fatalf("expected an oversized playlist error, got %v", err)
+	}
+}
+
+func TestParseM3U8AcceptsPlaylistLinesLongerThanDefaultScannerLimit(t *testing.T) {
+	playlistText := "#EXTM3U\n#EXTINF:1,\nfirst.ts\n#" + strings.Repeat("x", 70*1024) + "\n#EXTINF:1,\nsecond.ts\n#EXT-X-ENDLIST\n"
+	client := &http.Client{Transport: mockRoundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(playlistText)),
+			Header:     make(http.Header),
+		}, nil
+	})}
+
+	playlist, err := ParseM3U8(context.Background(), client, "https://cdn.example/playlist.m3u8")
+	if err != nil {
+		t.Fatalf("ParseM3U8 failed: %v", err)
+	}
+	if len(playlist.Segments) != 2 {
+		t.Fatalf("got %d segments, want 2", len(playlist.Segments))
+	}
+}
+
 func TestDecryptAES128_InvalidIV(t *testing.T) {
 	key := []byte("0123456789abcdef")
 	ciphertext := make([]byte, 32)
@@ -685,7 +779,10 @@ func TestM3U8_CompactIV_RFC8216(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			line := fmt.Sprintf(`#EXT-X-KEY:METHOD=AES-128,URI="https://example.com/key.bin",IV=%s`, tc.ivAttr)
 			parsedURL, _ := url.Parse("https://example.com/playlist.m3u8")
-			keyURL, iv := parseKeyLine(line, parsedURL)
+			keyURL, iv, err := parseKeyLine(line, parsedURL)
+			if err != nil {
+				t.Fatalf("parseKeyLine failed: %v", err)
+			}
 
 			if keyURL != "https://example.com/key.bin" {
 				t.Fatalf("expected keyURL https://example.com/key.bin, got %s", keyURL)
@@ -831,7 +928,7 @@ func TestMerger_ZeroByteGuard(t *testing.T) {
 	outPath := filepath.Join(tempDir, "out.mp4")
 
 	// Merging 0-byte segments should fail and not leave a 0-byte file
-	resultPath, err := merger.MergeSegments(tempDir, outPath, 1)
+	resultPath, err := merger.MergeSegments(context.Background(), tempDir, outPath, 1)
 	if err == nil {
 		t.Fatalf("expected error when merging empty files, got nil (resultPath: %s)", resultPath)
 	}

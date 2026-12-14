@@ -4,5 +4,14 @@
 frontend/dist
 backend/data
 backend/downloads
+data
+downloads
+**/backups
+*.db
+*.db-shm
+*.db-wal
 backend/.gocache
-*.exe
+**/*.exe
+**/.env
+**/.env.*
+**/.vitest

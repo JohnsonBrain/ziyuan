@@ -1,6 +1,8 @@
 package downloader
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -109,7 +111,10 @@ func (m *Manager) GetTempStats() (*TempStats, error) {
 				}
 			} else {
 				t, err := m.db.GetTaskByID(entry.Name())
-				if err != nil || t == nil || t.Status == model.StatusCompleted {
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+				if t == nil || t.Status == model.StatusCompleted {
 					isOrphan = true
 				}
 			}
@@ -127,6 +132,8 @@ func (m *Manager) GetTempStats() (*TempStats, error) {
 
 // CleanTempDirs removes orphaned or non-active temporary segment folders
 func (m *Manager) CleanTempDirs(cleanAllNonActive bool) (int, int64, string, error) {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
 	settings, err := m.db.GetSettings()
 	if err != nil {
 		return 0, 0, "0 B", err
@@ -189,7 +196,10 @@ func (m *Manager) CleanTempDirs(cleanAllNonActive bool) (int, int64, string, err
 				}
 			} else {
 				t, err := m.db.GetTaskByID(folderName)
-				if err != nil || t == nil || t.Status == model.StatusCompleted {
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return cleanedCount, freedBytes, formatDiskBytes(uint64(freedBytes)), err
+				}
+				if t == nil || t.Status == model.StatusCompleted {
 					shouldDelete = true
 				}
 			}

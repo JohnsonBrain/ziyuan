@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"ziyuan-backend/internal/storage"
 )
 
 // SanitizeFilename cleanses and sanitizes strings destined for file or directory names.
@@ -86,27 +87,44 @@ func sanitizeFilename(s string) string {
 	return SanitizeFilename(s)
 }
 
-// EnsureUniqueFilePath checks if targetPath exists on disk. If so, it appends an incrementing counter
-// like "filename (1).mp4", "filename (2).mp4" before returning, guaranteeing that existing files are never overwritten.
-func EnsureUniqueFilePath(targetPath string) string {
-	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-		return targetPath
+// Read the directory once per batch. A task owns its output stem even before
+// its file exists, and HLS may finish with a different extension.
+func seriesOutputStems(db *storage.DB, dir, relativeDir string) (map[string]bool, error) {
+	paths, err := db.SeriesOutputPaths(relativeDir)
+	if err != nil {
+		return nil, err
 	}
+	reserved := make(map[string]bool, len(paths))
+	reserve := func(path string) {
+		name := strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".part")
+		reserved[strings.TrimSuffix(name, filepath.Ext(name))] = true
+	}
+	for _, path := range paths {
+		reserve(path)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		reserve(entry.Name())
+	}
+	return reserved, nil
+}
 
-	dir := filepath.Dir(targetPath)
-	ext := filepath.Ext(targetPath)
-	base := strings.TrimSuffix(filepath.Base(targetPath), ext)
-
-	counter := 1
-	for {
-		candidate := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, counter, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
+func allocateOutputPath(path string, reserved map[string]bool) string {
+	dir, name := filepath.Split(path)
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	for i := 0; ; i++ {
+		stem := base
+		if i > 0 {
+			stem = fmt.Sprintf("%s (%d)", base, i)
 		}
-		counter++
-		if counter > 999 {
-			break
+		key := strings.ToLower(stem)
+		if !reserved[key] {
+			reserved[key] = true
+			return filepath.Join(dir, stem+ext)
 		}
 	}
-	return targetPath
 }

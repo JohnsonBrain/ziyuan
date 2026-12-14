@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -17,6 +18,46 @@ type gzipWriter struct {
 	headerWritten  bool
 }
 
+func acceptsGzip(header string) bool {
+	var wildcardQuality float64
+	wildcardFound := false
+	for _, coding := range strings.Split(header, ",") {
+		parts := strings.Split(coding, ";")
+		name := strings.TrimSpace(parts[0])
+		quality := 1.0
+		for _, parameter := range parts[1:] {
+			key, value, ok := strings.Cut(strings.TrimSpace(parameter), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "q") {
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					quality = 0
+				} else {
+					quality = parsed
+				}
+				break
+			}
+		}
+		if strings.EqualFold(name, "gzip") {
+			return quality > 0
+		}
+		if name == "*" {
+			wildcardQuality, wildcardFound = quality, true
+		}
+	}
+	return wildcardFound && wildcardQuality > 0
+}
+
+func addVaryHeader(header http.Header, value string) {
+	for _, vary := range header.Values("Vary") {
+		for _, existing := range strings.Split(vary, ",") {
+			if strings.TrimSpace(existing) == "*" || strings.EqualFold(strings.TrimSpace(existing), value) {
+				return
+			}
+		}
+	}
+	header.Add("Vary", value)
+}
+
 func (g *gzipWriter) initGzip() {
 	if g.headerWritten {
 		return
@@ -24,7 +65,7 @@ func (g *gzipWriter) initGzip() {
 	g.headerWritten = true
 
 	status := g.Status()
-	if status == http.StatusNotModified || status == http.StatusNoContent {
+	if status == http.StatusNotModified || status == http.StatusNoContent || status == http.StatusPartialContent {
 		g.shouldCompress = false
 		return
 	}
@@ -46,7 +87,7 @@ func (g *gzipWriter) initGzip() {
 
 	g.shouldCompress = true
 	g.Header().Set("Content-Encoding", "gzip")
-	g.Header().Set("Vary", "Accept-Encoding")
+	addVaryHeader(g.Header(), "Accept-Encoding")
 	g.Header().Del("Content-Length")
 }
 
@@ -70,11 +111,12 @@ func (g *gzipWriter) WriteHeader(code int) {
 	if g.headerWritten {
 		return
 	}
-	if code == http.StatusNotModified || code == http.StatusNoContent {
+	if code == http.StatusNotModified || code == http.StatusNoContent || code == http.StatusPartialContent {
 		g.shouldCompress = false
 		g.headerWritten = true
-		g.Header().Del("Content-Encoding")
-		g.Header().Del("Vary")
+		if code != http.StatusPartialContent {
+			g.Header().Del("Content-Encoding")
+		}
 		g.ResponseWriter.WriteHeader(code)
 		return
 	}
@@ -112,8 +154,13 @@ func GzipMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		if c.Request.Method == http.MethodHead || c.Request.Header.Get("Range") != "" {
+			c.Next()
+			return
+		}
 
-		if !strings.Contains(c.Request.Header.Get("Accept-Encoding"), "gzip") {
+		addVaryHeader(c.Writer.Header(), "Accept-Encoding")
+		if !acceptsGzip(strings.Join(c.Request.Header.Values("Accept-Encoding"), ",")) {
 			c.Next()
 			return
 		}

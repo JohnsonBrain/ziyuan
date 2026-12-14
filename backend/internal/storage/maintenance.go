@@ -47,41 +47,31 @@ func (s *DB) BackupTo(destPath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	escapedPath := filepath.ToSlash(destPath)
-	escapedPath = strings.ReplaceAll(escapedPath, "'", "''")
-
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(100*(1<<attempt)) * time.Millisecond)
 		}
-		// Ensure destination file does not exist beforehand (VACUUM INTO fails if target file exists)
-		_ = os.Remove(destPath)
-
-		_, _ = s.db.Exec("PRAGMA busy_timeout = 10000;")
-		_, err := s.db.Exec(fmt.Sprintf("VACUUM INTO '%s';", escapedPath))
+		// VACUUM INTO accepts an empty file. Publish the snapshot only after SQLite
+		// has finished so an interrupted backup preserves the previous snapshot.
+		tmp, err := os.CreateTemp(filepath.Dir(destPath), ".snapshot-*")
+		if err != nil {
+			return err
+		}
+		if err = tmp.Close(); err == nil {
+			_, err = s.db.Exec("VACUUM INTO ?", tmp.Name())
+		}
+		if err == nil {
+			err = os.Rename(tmp.Name(), destPath)
+		}
 		if err == nil {
 			return nil
 		}
-		lastErr = err
+		_ = os.Remove(tmp.Name())
 		lowerMsg := strings.ToLower(err.Error())
-		if !strings.Contains(lowerMsg, "locked") && !strings.Contains(lowerMsg, "busy") {
-			break
+		if attempt == 2 || (!strings.Contains(lowerMsg, "locked") && !strings.Contains(lowerMsg, "busy")) {
+			return fmt.Errorf("create SQLite snapshot: %w", err)
 		}
 	}
-
-	// Fallback for older environments or persistent lock: flush WAL to main DB and copy
-	_ = os.Remove(destPath)
-	_, _ = s.db.Exec("PRAGMA busy_timeout = 10000;")
-	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-	input, readErr := os.ReadFile(s.dbPath)
-	if readErr != nil {
-		return fmt.Errorf("vacuum into failed: %w, fallback read error: %v", lastErr, readErr)
-	}
-	if writeErr := os.WriteFile(destPath, input, 0644); writeErr != nil {
-		return fmt.Errorf("vacuum into failed: %w, fallback write error: %v", lastErr, writeErr)
-	}
-	return nil
 }
 
 type VacuumResult struct {

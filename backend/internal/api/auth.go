@@ -188,7 +188,11 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	settings, _ := h.db.GetSettings()
+	settings, err := h.db.GetSettings()
+	if err != nil {
+		internalError(c, "读取系统设置", err)
+		return
+	}
 	token, err := auth.GenerateToken(user, settings.JWTSecret, 7*24*time.Hour)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "生成鉴权凭据失败"})

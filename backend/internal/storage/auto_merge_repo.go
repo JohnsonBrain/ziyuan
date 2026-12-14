@@ -137,6 +137,9 @@ func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, clai
 			allCompleted = false
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
 	rows.Close()
 
 	if len(items) < 2 || !allCompleted {
