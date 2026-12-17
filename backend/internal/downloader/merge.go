@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,8 +38,7 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 	m.controlMu.Lock()
 	defer m.controlMu.Unlock()
 
-	// Duplicate merge protection: check if an identical merge task for this user and title is already active or preparing
-	lockKey := userID + ":" + title
+	title = strings.TrimSpace(title)
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -48,7 +48,8 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 		// at.task fields are guarded by at.mu, not m.mu. Locking order is always
 		// m.mu -> at.mu (see speedTicker), so acquiring at.mu here is race-free.
 		at.mu.Lock()
-		match := at.task != nil && at.task.SourceURL == "" && at.task.Status == model.StatusMerging && at.task.UserID == userID && at.task.Title == title
+		match := at.task != nil && at.task.Status == model.StatusMerging && at.task.UserID == userID &&
+			at.task.Title == title && slices.Equal(at.mergeInputs, taskIDs)
 		var existingTask *model.DownloadTask
 		if match {
 			snapshot := *at.task
@@ -61,24 +62,12 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 			return existingTask, nil
 		}
 	}
-	if _, preparing := m.mergingTitles[lockKey]; preparing {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("该剧集「%s」的合并任务正在准备中，请勿重复触发", title)
-	}
-	m.mergingTitles[lockKey] = struct{}{}
 	m.mu.Unlock()
-
-	defer func() {
-		m.mu.Lock()
-		delete(m.mergingTitles, lockKey)
-		m.mu.Unlock()
-	}()
 
 	cleanTitle := sanitizeFilename(title)
 	if cleanTitle == "" {
 		cleanTitle = "未命名影视"
 	}
-	title = strings.TrimSpace(title)
 	if title == "" {
 		title = cleanTitle
 	}
@@ -138,7 +127,9 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 
 	// Create temp directory for concat list
 	tempConcatDir := filepath.Join(settings.DownloadDir, ".temp", "merge_"+uuid.New().String()[:8])
-	_ = os.MkdirAll(tempConcatDir, 0755)
+	if err := os.MkdirAll(tempConcatDir, 0755); err != nil {
+		return nil, err
+	}
 
 	concatTxt := filepath.Join(tempConcatDir, "concat.txt")
 	var sb strings.Builder
@@ -180,9 +171,10 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 
 	ctx, cancel := context.WithCancel(context.Background())
 	at := &activeTask{
-		task:   mergedTask,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		task:        mergedTask,
+		mergeInputs: slices.Clone(taskIDs),
+		cancel:      cancel,
+		done:        make(chan struct{}),
 	}
 
 	m.mu.Lock()

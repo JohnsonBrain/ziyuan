@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"io"
 	"log/slog"
@@ -40,9 +39,9 @@ func (a *Aggregator) TestSourceLatency(ctx context.Context, src model.Source) in
 		return 0
 	}
 	if valid {
-		a.recordSourceSuccess(src.ID)
+		a.recordSourceSuccess(src)
 	} else {
-		a.recordSourceFailure(src.ID)
+		a.recordSourceFailure(src)
 	}
 	return latency
 }
@@ -82,22 +81,11 @@ func (a *Aggregator) checkSourceList(ctx context.Context, endpoint string) (*int
 	}
 	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
 	if bytes.HasPrefix(body, []byte("<")) {
-		var feed struct {
-			XMLName xml.Name
-			List    *xmlList   `xml:"list"`
-			Videos  []xmlVideo `xml:"video"`
-		}
-		if xml.Unmarshal(body, &feed) != nil || (feed.XMLName.Local != "rss" && feed.XMLName.Local != "root") {
+		list, err := parseXMLList(body)
+		if err != nil {
 			return nil, false
 		}
-		if feed.List == nil {
-			return nil, feed.XMLName.Local == "root" && len(feed.Videos) > 0
-		}
-		count := feed.List.RecordCount
-		if count != nil && *count < 0 || len(feed.List.Videos) == 0 && (count == nil || *count != 0) {
-			return nil, false
-		}
-		return count, true
+		return list.RecordCount, true
 	}
 
 	var result struct {
@@ -109,7 +97,7 @@ func (a *Aggregator) checkSourceList(ctx context.Context, endpoint string) (*int
 		} `json:"list"`
 	}
 	if json.Unmarshal(body, &result) != nil || result.List == nil ||
-		(result.Code != "" && result.Code != "1" && result.Code != "200") {
+		(result.Code != "" && !successfulCMSCode(result.Code.String())) {
 		return nil, false
 	}
 	if len(result.List) > 0 && result.List[0].ID == nil && strings.TrimSpace(result.List[0].Name) == "" {

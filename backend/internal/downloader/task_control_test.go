@@ -354,7 +354,7 @@ func TestSplitAutoMergeWaitsForLastRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, claimed, err := db.ClaimAutoMergeBatch(first[0].AutoMergeBatchID, "owner"); err != nil || claimed {
+	if _, claimed, err := db.ClaimAutoMergeBatch(first[0].AutoMergeBatchID, "owner", "show"); err != nil || claimed {
 		t.Fatalf("early claim: %v, %v", claimed, err)
 	}
 	last, err := mgr.CreateTasksBatchWithBatchID("show", "source", "owner", "viewer", episodes[2:], true, "batch", false)
@@ -365,7 +365,7 @@ func TestSplitAutoMergeWaitsForLastRequest(t *testing.T) {
 	if err := db.SaveTaskState(last[0]); err != nil {
 		t.Fatal(err)
 	}
-	ids, claimed, err := db.ClaimAutoMergeBatch("batch", "owner")
+	ids, claimed, err := db.ClaimAutoMergeBatch("batch", "owner", "show")
 	if err != nil || !claimed || len(ids) != 3 || ids[2] != last[0].ID {
 		t.Fatalf("final claim: %v, %v, %v", ids, claimed, err)
 	}

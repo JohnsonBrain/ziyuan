@@ -60,6 +60,7 @@ type SortType = 'default' | 'sources' | 'year';
 
 interface SearchCacheState {
   keyword: string;
+  submittedKeyword?: string;
   results: AggregatedVideo[];
   hasSearched: boolean;
   selectedCategory: string;
@@ -100,6 +101,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
   const cachedState = useMemo(() => loadSearchCache(), []);
   const [keyword, setKeyword] = useState(cachedState.keyword);
+  const [submittedKeyword, setSubmittedKeyword] = useState(
+    cachedState.submittedKeyword ?? (cachedState.hasSearched ? cachedState.keyword : '')
+  );
   const [loading, setLoading] = useState(false);
   const [streamProgress, setStreamProgress] = useState<{ finished: number; total: number; source: string } | null>(null);
   const [results, setResults] = useState<AggregatedVideo[]>(cachedState.results);
@@ -233,6 +237,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     try {
       const stateToSave: SearchCacheState = {
         keyword,
+        submittedKeyword,
         results,
         hasSearched,
         selectedCategory,
@@ -243,7 +248,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
       };
       sessionStorage.setItem('zy_search_cache', JSON.stringify(stateToSave));
     } catch (_) {}
-  }, [keyword, results, hasSearched, selectedCategory, selectedYear, sortBy, currentPage, pageSize]);
+  }, [keyword, submittedKeyword, results, hasSearched, selectedCategory, selectedYear, sortBy, currentPage, pageSize]);
 
   // Search History from localStorage
   const [history, setHistory] = useState<string[]>(() => {
@@ -492,6 +497,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
         setSelectedYear(year);
         if (q) {
           handleSearchRef.current(q);
+        } else {
+          abortControllerRef.current?.abort();
+          setSubmittedKeyword('');
+          setResults([]);
+          setHasSearched(false);
+          setLoading(false);
+          setLoadingMoreUpstream(false);
+          setStreamProgress(null);
         }
       } catch (_) {}
     };
@@ -504,13 +517,13 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   useEffect(() => {
     try {
       const newUrl = buildSearchUrl(window.location.pathname, window.location.search, {
-        keyword,
+        keyword: submittedKeyword,
         category: selectedCategory,
         year: selectedYear,
       });
       window.history.replaceState(null, '', newUrl);
     } catch (_) {}
-  }, [keyword, selectedCategory, selectedYear]);
+  }, [submittedKeyword, selectedCategory, selectedYear]);
 
   const trimmedKeyword = keyword.trim().toLowerCase();
   const matchedHistory = useMemo(
@@ -547,6 +560,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
     setIsSearchFocused(false);
     setKeyword(q);
+    setSubmittedKeyword(q);
     saveHistory(q);
 
     // If searching while on custom tabs (favorites or watch history), auto-switch to '全部' to display search results
@@ -556,6 +570,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
     setResults([]);
     setLoading(true);
+    setLoadingMoreUpstream(false);
     setHasSearched(true);
     setCurrentPage(1);
     setUpstreamPage(1);
@@ -571,11 +586,17 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
         const normTitle = item.title.trim().toLowerCase();
         if (titleMap.has(normTitle)) {
           const existing = titleMap.get(normTitle)!;
-          const combinedSources = deduplicateSources([...existing.sources, ...item.sources]);
+          const combinedSources = deduplicateSources([...item.sources, ...existing.sources]);
           const posterUpdated = !existing.poster && Boolean(item.poster);
           const actorUpdated = !existing.actor && Boolean(item.actor);
           const contentUpdated = !existing.content && Boolean(item.content);
-          const sourcesChanged = combinedSources.length !== existing.sources.length;
+          const sourcesChanged = combinedSources.length !== existing.sources.length ||
+            combinedSources.some((source, index) => {
+              const previous = existing.sources[index];
+              return source.sourceId !== previous.sourceId || source.vodId !== previous.vodId ||
+                source.vodRemarks !== previous.vodRemarks || source.vodTime !== previous.vodTime ||
+                source.sourceName !== previous.sourceName || source.latencyMs !== previous.latencyMs;
+            });
 
           if (sourcesChanged || posterUpdated || actorUpdated || contentUpdated) {
             titleMap.set(normTitle, {
@@ -680,12 +701,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   handleSearchRef.current = handleSearch;
 
   const handleLoadMoreUpstream = async () => {
-    const q = keyword.trim();
-    if (!q || loading || loadingMoreUpstream || !hasMoreUpstream) return;
+    if (!submittedKeyword || loading || loadingMoreUpstream || !hasMoreUpstream) return;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     const nextPage = upstreamPage + 1;
     setLoadingMoreUpstream(true);
     try {
-      const data = await api.searchVideos(q, nextPage, []);
+      const data = await api.searchVideos(submittedKeyword, nextPage, [], controller.signal);
+      if (controller.signal.aborted) return;
       const newItems = (data.results || []).map((v) => ({
         ...v,
         sources: deduplicateSources(v.sources),
@@ -733,9 +756,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
         success(`第 ${nextPage} 页加载完成，新增 ${addedCount} 部影视，聚合源线路已同步更新`);
       }
     } catch (err) {
-      error(`抓取更多聚合数据失败: ${getErrorMessage(err) || err}`);
+      if (!controller.signal.aborted) error(`抓取更多聚合数据失败: ${getErrorMessage(err) || err}`);
     } finally {
-      setLoadingMoreUpstream(false);
+      if (!controller.signal.aborted) setLoadingMoreUpstream(false);
     }
   };
 
@@ -1472,7 +1495,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
                 onToggleFavorite={toggleFavorite}
                 onPlay={handleOpenPlay}
                 onDownload={handleOpenDownload}
-                searchKeyword={trimmedKeyword}
+                searchKeyword={submittedKeyword}
                 downloadStatus={downloadSummaryByTitle.get(video.title.trim().toLowerCase())}
               />
             ))}

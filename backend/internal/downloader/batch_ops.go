@@ -88,7 +88,7 @@ func (m *Manager) DeleteTasks(taskIDs []string, deleteFile bool) (int, error) {
 
 		if task.AutoMergeBatchID != "" {
 			m.mu.Lock()
-			delete(m.autoMergeRetries, task.AutoMergeBatchID)
+			delete(m.autoMergeRetries, autoMergeKey{task.AutoMergeBatchID, task.UserID, task.Title})
 			m.mu.Unlock()
 		}
 	}

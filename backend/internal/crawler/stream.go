@@ -87,9 +87,12 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 		// Circuit Breaker: filter out sources currently in circuit breaker cooldown first
 		var healthySources []model.Source
 		for _, s := range targetSources {
-			if !a.isCircuitOpen(s.ID) {
+			if !a.isCircuitOpen(s) {
 				healthySources = append(healthySources, s)
 			}
+		}
+		if len(targetSources) > 0 && len(healthySources) == 0 {
+			return nil, fmt.Errorf("所有已启用的采集源暂时不可用，请稍后重试")
 		}
 		targetSources = healthySources
 
@@ -152,12 +155,12 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 				// expired; counting those as failures used to trip the circuit breaker
 				// for completely healthy sources after three abandoned searches.
 				if fetchCtx.Err() == nil {
-					a.recordSourceFailure(s.ID)
+					a.recordSourceFailure(s)
 				}
 				resultChan <- searchResult{source: s, items: nil}
 				return
 			}
-			a.recordSourceSuccess(s.ID)
+			a.recordSourceSuccess(s)
 			resultChan <- searchResult{source: s, items: items, ok: true}
 		}(src)
 	}

@@ -1,9 +1,13 @@
 package crawler
 
 import (
+	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"html"
+	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -212,38 +216,85 @@ type xmlList struct {
 	Videos      []xmlVideo `xml:"video"`
 }
 
-type xmlRSS struct {
-	XMLName xml.Name `xml:"rss"`
-	List    xmlList  `xml:"list"`
+func readCMSVideos(reader io.Reader) ([]model.CMSVodItem, error) {
+	const maxBody = 8 * 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(reader, maxBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBody {
+		return nil, fmt.Errorf("CMS response exceeds 8 MiB")
+	}
+	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	var videos []model.CMSVodItem
+	if bytes.HasPrefix(body, []byte("<")) {
+		response, err := ParseXMLCMSResponse(body)
+		if err != nil {
+			return nil, err
+		}
+		videos = response.List
+	} else {
+		var response model.CMSResponse
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, err
+		}
+		if response.List == nil || (response.Code != nil && !successfulCMSCode(fmt.Sprint(response.Code))) {
+			return nil, fmt.Errorf("invalid CMS list response")
+		}
+		videos = response.List
+	}
+	valid := slices.DeleteFunc(videos, func(video model.CMSVodItem) bool {
+		if strings.TrimSpace(video.VodName) == "" {
+			return true
+		}
+		switch id := video.VodID.(type) {
+		case string:
+			return strings.TrimSpace(id) == ""
+		case float64:
+			return false
+		default:
+			return true
+		}
+	})
+	if len(videos) > 0 && len(valid) == 0 {
+		return nil, fmt.Errorf("CMS list has no usable video records")
+	}
+	return valid, nil
 }
 
-type xmlRoot struct {
-	XMLName xml.Name   `xml:"root"`
-	List    xmlList    `xml:"list"`
-	Videos  []xmlVideo `xml:"video"`
+func successfulCMSCode(code string) bool {
+	return code == "1" || code == "200"
+}
+
+func parseXMLList(data []byte) (*xmlList, error) {
+	var feed struct {
+		XMLName xml.Name
+		List    *xmlList   `xml:"list"`
+		Videos  []xmlVideo `xml:"video"`
+	}
+	if err := xml.Unmarshal(data, &feed); err != nil {
+		return nil, err
+	}
+	if feed.XMLName.Local == "root" && len(feed.Videos) > 0 && (feed.List == nil || len(feed.List.Videos) == 0) {
+		return &xmlList{Videos: feed.Videos}, nil
+	}
+	if (feed.XMLName.Local != "rss" && feed.XMLName.Local != "root") || feed.List == nil {
+		return nil, fmt.Errorf("missing CMS XML list")
+	}
+	count := feed.List.RecordCount
+	if (count != nil && *count < 0) || (len(feed.List.Videos) == 0 && (count == nil || *count != 0)) {
+		return nil, fmt.Errorf("invalid CMS XML record count")
+	}
+	return feed.List, nil
 }
 
 // ParseXMLCMSResponse parses legacy MacCMS XML/RSS API responses into standard CMSResponse
 func ParseXMLCMSResponse(data []byte) (*model.CMSResponse, error) {
-	// 1. Try standard MacCMS RSS envelope
-	var rss xmlRSS
-	if err := xml.Unmarshal(data, &rss); err == nil && len(rss.List.Videos) > 0 {
-		return convertXMLVideosToCMSResponse(rss.List.Videos), nil
+	list, err := parseXMLList(data)
+	if err != nil {
+		return nil, err
 	}
-
-	// 2. Try generic root envelope
-	var root xmlRoot
-	if err := xml.Unmarshal(data, &root); err == nil {
-		videos := root.List.Videos
-		if len(videos) == 0 {
-			videos = root.Videos
-		}
-		if len(videos) > 0 {
-			return convertXMLVideosToCMSResponse(videos), nil
-		}
-	}
-
-	return nil, fmt.Errorf("no videos found in xml payload")
+	return convertXMLVideosToCMSResponse(list.Videos), nil
 }
 
 func convertXMLVideosToCMSResponse(videos []xmlVideo) *model.CMSResponse {

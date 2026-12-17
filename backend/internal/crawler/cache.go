@@ -82,10 +82,10 @@ func (a *Aggregator) setCache(key string, results []model.AggregatedVideo) {
 }
 
 // isCircuitOpen checks if the target source has repeatedly timed out or failed and is temporarily in cooldown
-func (a *Aggregator) isCircuitOpen(sourceID string) bool {
+func (a *Aggregator) isCircuitOpen(source model.Source) bool {
 	a.breakerMu.RLock()
 	defer a.breakerMu.RUnlock()
-	if b, ok := a.breakers[sourceID]; ok {
+	if b, ok := a.breakers[sourceEndpoint{source.ID, source.API}]; ok {
 		if b.consecutiveFailures >= 3 && time.Now().Before(b.circuitOpenUntil) {
 			return true
 		}
@@ -94,27 +94,25 @@ func (a *Aggregator) isCircuitOpen(sourceID string) bool {
 }
 
 // recordSourceSuccess resets consecutive failure counters on successful response
-func (a *Aggregator) recordSourceSuccess(sourceID string) {
+func (a *Aggregator) recordSourceSuccess(source model.Source) {
 	a.breakerMu.Lock()
 	defer a.breakerMu.Unlock()
-	if b, ok := a.breakers[sourceID]; ok {
-		b.consecutiveFailures = 0
-		b.circuitOpenUntil = time.Time{}
-	}
+	delete(a.breakers, sourceEndpoint{source.ID, source.API})
 }
 
 // recordSourceFailure increments failures and trips the circuit breaker for 10 minutes after 3 consecutive failures
-func (a *Aggregator) recordSourceFailure(sourceID string) {
+func (a *Aggregator) recordSourceFailure(source model.Source) {
 	a.breakerMu.Lock()
 	defer a.breakerMu.Unlock()
-	b, ok := a.breakers[sourceID]
+	key := sourceEndpoint{source.ID, source.API}
+	b, ok := a.breakers[key]
 	if !ok {
 		b = &sourceBreaker{}
-		a.breakers[sourceID] = b
+		a.breakers[key] = b
 	}
 	b.consecutiveFailures++
 	if b.consecutiveFailures >= 3 {
 		b.circuitOpenUntil = time.Now().Add(10 * time.Minute)
-		slog.Warn("circuit breaker opened for source after consecutive failures", "source_id", sourceID, "failures", b.consecutiveFailures, "cooldown", "10m")
+		slog.Warn("circuit breaker opened for source after consecutive failures", "source_id", source.ID, "failures", b.consecutiveFailures, "cooldown", "10m")
 	}
 }

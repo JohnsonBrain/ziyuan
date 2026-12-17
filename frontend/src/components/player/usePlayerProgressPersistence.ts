@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 
 export interface UsePlayerProgressPersistenceOptions {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -17,36 +17,24 @@ export function usePlayerProgressPersistence(
   const { videoRef, progressKey, titleProgressKey, syncWatchHistoryToCloud } = options;
 
   const flushSaveTime = (isBeacon = false) => {
-    if (videoRef.current && videoRef.current.currentTime > 5) {
-      const cur = videoRef.current.currentTime;
-      const dur = videoRef.current.duration || 0;
-      try {
-        localStorage.setItem(progressKey, String(cur));
-        localStorage.setItem(titleProgressKey, String(cur));
-      } catch (_) {}
-      syncWatchHistoryToCloud(cur, dur, isBeacon);
-    }
+    const video = videoRef.current;
+    if (!video || video.currentTime <= 5) return;
+    const position = video.currentTime;
+    try {
+      localStorage.setItem(progressKey, String(position));
+      localStorage.setItem(titleProgressKey, String(position));
+    } catch (_) {}
+    syncWatchHistoryToCloud(position, video.duration || 0, isBeacon);
   };
 
-  const latestSyncRef = useRef(syncWatchHistoryToCloud);
-  latestSyncRef.current = syncWatchHistoryToCloud;
+  const latestSaveRef = useRef(flushSaveTime);
+  latestSaveRef.current = flushSaveTime;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     // Snapshot keys and sync callback per episode: the cleanup that runs when the
     // episode changes must persist the OLD episode's position under its own key,
     // not under the key of the episode that just started.
-    const sync = latestSyncRef.current;
-    const saveSnapshot = (isBeacon: boolean) => {
-      const video = videoRef.current;
-      if (!video || video.currentTime <= 5) return;
-      const cur = video.currentTime;
-      const dur = video.duration || 0;
-      try {
-        localStorage.setItem(progressKey, String(cur));
-        localStorage.setItem(titleProgressKey, String(cur));
-      } catch (_) {}
-      sync(cur, dur, isBeacon);
-    };
+    const saveSnapshot = latestSaveRef.current;
     const handleUnload = () => {
       saveSnapshot(true);
     };

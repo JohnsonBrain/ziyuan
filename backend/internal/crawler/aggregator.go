@@ -1,9 +1,7 @@
 package crawler
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +30,11 @@ type sourceBreaker struct {
 	circuitOpenUntil    time.Time
 }
 
+type sourceEndpoint struct {
+	id  string
+	api string
+}
+
 type StreamBatchEvent struct {
 	SourceName      string                  `json:"source"`
 	FinishedSources int                     `json:"finishedSources"`
@@ -46,7 +49,7 @@ type Aggregator struct {
 	detailCache map[string]detailCacheEntry
 	mu          sync.RWMutex
 	sf          *SingleFlight
-	breakers    map[string]*sourceBreaker
+	breakers    map[sourceEndpoint]*sourceBreaker
 	breakerMu   sync.RWMutex
 	// revalidating tracks detail cache keys with an in-flight background refresh,
 	// guarded by mu, so a stale entry spawns one goroutine instead of one per request.
@@ -60,7 +63,7 @@ func NewAggregator(db *storage.DB) *Aggregator {
 		cache:        make(map[string]cacheEntry),
 		detailCache:  make(map[string]detailCacheEntry),
 		sf:           NewSingleFlight(),
-		breakers:     make(map[string]*sourceBreaker),
+		breakers:     make(map[sourceEndpoint]*sourceBreaker),
 		revalidating: make(map[string]struct{}),
 	}
 	return agg
@@ -126,54 +129,34 @@ func mergeVodItemIntoAggregated(groupMap map[string]*model.AggregatedVideo, orde
 		*order = append(*order, normKey)
 	}
 
-	// Check for duplicates in agg.Sources to prevent redundant switches in player and card UI
-	isDup := false
 	newRemarks := strings.TrimSpace(item.VodRemarks)
+	candidate := model.AggregatedSource{
+		SourceID:   src.ID,
+		SourceName: src.Name,
+		VodID:      item.VodID,
+		VodRemarks: newRemarks,
+		VodTime:    item.VodTime,
+		LatencyMs:  src.LatencyMs,
+	}
+	duplicate := false
 	for idx, existing := range agg.Sources {
-		// 1. Exact match by SourceID and VodID
-		if existing.SourceID == src.ID && fmt.Sprintf("%v", existing.VodID) == fmt.Sprintf("%v", item.VodID) {
-			isDup = true
-			break
+		if existing.SourceID != src.ID && existing.SourceName != src.Name {
+			continue
 		}
-		// 2. Same SourceID: if existing remarks match or new remarks are empty
-		if existing.SourceID == src.ID {
-			if strings.TrimSpace(existing.VodRemarks) == newRemarks || newRemarks == "" {
-				isDup = true
-				break
-			}
-			// If existing had empty remarks but new has remarks, upgrade existing
-			if strings.TrimSpace(existing.VodRemarks) == "" && newRemarks != "" {
-				agg.Sources[idx].VodRemarks = newRemarks
-				agg.Sources[idx].VodID = item.VodID
-				isDup = true
-				break
-			}
+		previousRemarks := strings.TrimSpace(existing.VodRemarks)
+		sameVideo := existing.SourceID == src.ID && fmt.Sprint(existing.VodID) == fmt.Sprint(item.VodID)
+		if !sameVideo && previousRemarks != "" && newRemarks != "" && previousRemarks != newRemarks {
+			continue
 		}
-		// 3. Same SourceName with identical remarks (e.g. mirror CMS sources)
-		if existing.SourceName == src.Name {
-			if strings.TrimSpace(existing.VodRemarks) == newRemarks || newRemarks == "" {
-				isDup = true
-				break
-			}
-			if strings.TrimSpace(existing.VodRemarks) == "" && newRemarks != "" {
-				agg.Sources[idx].VodRemarks = newRemarks
-				agg.Sources[idx].VodID = item.VodID
-				agg.Sources[idx].SourceID = src.ID
-				isDup = true
-				break
-			}
+		if previousRemarks == "" && newRemarks != "" {
+			agg.Sources[idx] = candidate
 		}
+		duplicate = true
+		break
 	}
 
-	if !isDup {
-		agg.Sources = append(agg.Sources, model.AggregatedSource{
-			SourceID:   src.ID,
-			SourceName: src.Name,
-			VodID:      item.VodID,
-			VodRemarks: item.VodRemarks,
-			VodTime:    item.VodTime,
-			LatencyMs:  src.LatencyMs,
-		})
+	if !duplicate {
+		agg.Sources = append(agg.Sources, candidate)
 	}
 
 	if agg.Poster == "" && item.VodPic != "" {
@@ -221,26 +204,5 @@ func (a *Aggregator) searchSingleSource(ctx context.Context, src model.Source, k
 		return nil, fmt.Errorf("http status %d", resp.StatusCode)
 	}
 
-	// Limit response size to 8MB to protect against OOM memory spikes from rogue CMS endpoints
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
-	if err != nil {
-		return nil, err
-	}
-
-	// Strip UTF-8 BOM if present
-	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
-
-	var cmsResp model.CMSResponse
-	if err := json.Unmarshal(body, &cmsResp); err != nil {
-		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
-			if xmlResp, xmlErr := ParseXMLCMSResponse(body); xmlErr == nil && xmlResp != nil {
-				return xmlResp.List, nil
-			}
-		}
-		return nil, err
-	}
-
-	return cmsResp.List, nil
+	return readCMSVideos(resp.Body)
 }
-
-// GetVideoDetail retrieves video details for a specific source and vodId with in-memory caching and singleflight deduplication.

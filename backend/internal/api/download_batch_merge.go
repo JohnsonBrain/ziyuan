@@ -159,8 +159,13 @@ func (h *DownloadHandler) MergeEpisodes(c *gin.Context) {
 	// Verify ownership and that every episode belongs to the same drama: the output
 	// directory is derived from the requested title, so a mixed list would merge unrelated
 	// episodes into a file that looks like a single series.
-	var seriesTitle string
+	seen := make(map[string]bool, len(req.TaskIDs))
 	for _, tid := range req.TaskIDs {
+		if seen[tid] {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "合并列表中包含重复的分集任务"})
+			return
+		}
+		seen[tid] = true
 		t, err := h.db.GetTaskByID(tid)
 		if err != nil || t == nil {
 			c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "合并列表中存在已删除的任务，请刷新后重试"})
@@ -170,9 +175,10 @@ func (h *DownloadHandler) MergeEpisodes(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "列表中包含不属于当前用户的任务，无法执行合并"})
 			return
 		}
-		if title := strings.TrimSpace(t.Title); seriesTitle == "" {
-			seriesTitle = title
-		} else if title != seriesTitle {
+		if req.Title == "" {
+			req.Title = strings.TrimSpace(t.Title)
+		}
+		if strings.TrimSpace(t.Title) != req.Title {
 			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "只能合并同一部影视的分集，请按剧集分组选择"})
 			return
 		}

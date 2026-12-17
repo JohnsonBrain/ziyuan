@@ -17,10 +17,17 @@ import (
 
 type activeTask struct {
 	task        *model.DownloadTask
+	mergeInputs []string
 	cancel      context.CancelFunc
 	done        chan struct{}
 	recentBytes int64
 	mu          sync.Mutex
+}
+
+type autoMergeKey struct {
+	batchID string
+	userID  string
+	title   string
 }
 
 type Manager struct {
@@ -37,8 +44,7 @@ type Manager struct {
 	retryWaitUntil   map[string]time.Time
 	scheduleTrigger  chan struct{}
 	mergeSem         chan struct{}
-	autoMergeRetries map[string]int
-	mergingTitles    map[string]struct{}
+	autoMergeRetries map[autoMergeKey]int
 	retryTimer       *time.Timer
 	stopCh           chan struct{}
 	stopOnce         sync.Once
@@ -63,8 +69,7 @@ func NewManager(db *storage.DB) *Manager {
 		retryWaitUntil:   make(map[string]time.Time),
 		scheduleTrigger:  make(chan struct{}, 1),
 		mergeSem:         make(chan struct{}, 1),
-		autoMergeRetries: make(map[string]int),
-		mergingTitles:    make(map[string]struct{}),
+		autoMergeRetries: make(map[autoMergeKey]int),
 		stopCh:           make(chan struct{}),
 	}
 
@@ -258,7 +263,7 @@ func (m *Manager) checkAndTriggerAutoMerge(batchID, userID, username, title stri
 	if batchID == "" || m.isClosing() {
 		return
 	}
-	taskIDs, claimed, err := m.db.ClaimAutoMergeBatch(batchID, userID)
+	taskIDs, claimed, err := m.db.ClaimAutoMergeBatch(batchID, userID, title)
 	if err != nil {
 		slog.Error("failed to claim auto-merge batch", "batch_id", batchID, "error", err)
 		return
@@ -268,6 +273,7 @@ func (m *Manager) checkAndTriggerAutoMerge(batchID, userID, username, title stri
 	}
 
 	slog.Info("all episodes completed; triggering server-side merge", "episodes", len(taskIDs), "batch_id", batchID, "title", title)
+	key := autoMergeKey{batchID, userID, title}
 	_, mergeErr := m.MergeEpisodes(title, taskIDs, "", userID, username)
 	if mergeErr != nil {
 		slog.Error("auto merge failed", "title", title, "error", mergeErr)
@@ -279,10 +285,10 @@ func (m *Manager) checkAndTriggerAutoMerge(batchID, userID, username, title stri
 		}
 
 		m.mu.Lock()
-		m.autoMergeRetries[batchID]++
-		attempt := m.autoMergeRetries[batchID]
+		m.autoMergeRetries[key]++
+		attempt := m.autoMergeRetries[key]
 		if attempt > 3 {
-			delete(m.autoMergeRetries, batchID)
+			delete(m.autoMergeRetries, key)
 		}
 		m.mu.Unlock()
 		if attempt <= 3 && !m.isClosing() {
@@ -294,7 +300,7 @@ func (m *Manager) checkAndTriggerAutoMerge(batchID, userID, username, title stri
 	}
 
 	m.mu.Lock()
-	delete(m.autoMergeRetries, batchID)
+	delete(m.autoMergeRetries, key)
 	m.mu.Unlock()
 }
 

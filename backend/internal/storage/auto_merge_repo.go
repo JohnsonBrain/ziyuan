@@ -82,9 +82,7 @@ func (s *DB) RestoreAutoMergeBatchID(batchID string, taskIDs []string) error {
 // ClaimAutoMergeBatch atomically checks if all tasks for a batch are completed,
 // clears the batch ID in an exclusive transaction to prevent concurrent dual triggers,
 // and returns the completed task IDs sorted naturally by episode order.
-// When userID is non-empty the batch is scoped to that owner, so a batch id leaked by
-// one user cannot be claimed by another.
-func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, claimed bool, err error) {
+func (s *DB) ClaimAutoMergeBatch(batchID, userID, title string) (taskIDs []string, claimed bool, err error) {
 	if batchID == "" || strings.HasPrefix(batchID, PendingBatchPrefix) {
 		return nil, false, nil
 	}
@@ -95,12 +93,8 @@ func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, clai
 	// be trusted to identify a merge group on its own: scope every query to the owner.
 	// Without this, a user who learns another user's batch id can claim it and merge
 	// other people's episodes into their own folder.
-	batchWhere := "auto_merge_batch_id = ?"
-	batchArgs := []any{batchID}
-	if userID != "" {
-		batchWhere += " AND user_id = ?"
-		batchArgs = append(batchArgs, userID)
-	}
+	const batchWhere = "auto_merge_batch_id = ? AND user_id = ? AND title = ?"
+	batchArgs := []any{batchID, userID, title}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -113,7 +107,7 @@ func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, clai
 		SELECT id, episode, created_at, status 
 		FROM download_tasks 
 		WHERE `+batchWhere+`
-		ORDER BY created_at ASC
+		ORDER BY created_at ASC, id ASC
 	`, batchArgs...)
 	if err != nil {
 		return nil, false, err
@@ -167,7 +161,10 @@ func (s *DB) ClaimAutoMergeBatch(batchID, userID string) (taskIDs []string, clai
 	sort.SliceStable(items, func(i, j int) bool {
 		numI := extractEpisodeNumber(items[i].episode)
 		numJ := extractEpisodeNumber(items[j].episode)
-		if numI >= 0 && numJ >= 0 && numI != numJ {
+		if (numI >= 0) != (numJ >= 0) {
+			return numI >= 0
+		}
+		if numI != numJ {
 			return numI < numJ
 		}
 		if !items[i].createdAt.Equal(items[j].createdAt) {

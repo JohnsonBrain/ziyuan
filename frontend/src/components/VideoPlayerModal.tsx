@@ -487,14 +487,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   // When playing episode changes, ensure active episode is visible if chunks are used
   useEffect(() => {
-    if (activeEpisodeChunk !== -1 && episodeChunks.length > 0) {
-      const epNum = currentEpIdx + 1;
-      const targetChunk = episodeChunks.find((c) => epNum >= c.start && epNum <= c.end);
-      if (targetChunk && targetChunk.chunkIdx !== activeEpisodeChunk) {
-        setActiveEpisodeChunk(targetChunk.chunkIdx);
-      }
-    }
-  }, [currentEpIdx, episodeChunks, activeEpisodeChunk]);
+    const episode = currentEpIdx + 1;
+    const target = episodeChunks.find(chunk => episode >= chunk.start && episode <= chunk.end);
+    setActiveEpisodeChunk(previous => previous === -1 ? -1 : (target?.chunkIdx ?? -1));
+  }, [currentEpIdx, episodeChunks]);
 
   // Auto scroll to active episode in main grid
   useEffect(() => {

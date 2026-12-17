@@ -44,6 +44,53 @@ func testFFmpegPath(t *testing.T) string {
 	return executable
 }
 
+func TestMergeReuseRequiresSameOrderedEpisodes(t *testing.T) {
+	testFFmpegPath(t)
+	manager, db := newAuditManager(t)
+	defer manager.Shutdown()
+	settings, err := db.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.DownloadDir = t.TempDir()
+	if err := db.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two", "three"} {
+		path := filepath.Join(settings.DownloadDir, id+".mp4")
+		if err := os.WriteFile(path, []byte(id), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SaveTask(&model.DownloadTask{
+			ID: id, UserID: "owner", Title: "show", Episode: id, FilePath: path, Status: model.StatusCompleted,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager.mergeSem <- struct{}{}
+	defer func() { <-manager.mergeSem }()
+	merge := func(ids ...string) *model.DownloadTask {
+		t.Helper()
+		task, err := manager.MergeEpisodes("show", ids, "", "owner", "viewer")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	first := merge("one", "two")
+	if repeat := merge("one", "two"); repeat.ID != first.ID {
+		t.Fatal("identical merge started twice")
+	}
+	reversed := merge("two", "one")
+	second := merge("two", "three")
+	if first.ID == reversed.ID || first.ID == second.ID || reversed.ID == second.ID {
+		t.Fatal("different merge inputs reused the same job")
+	}
+	if first.FilePath == reversed.FilePath || first.FilePath == second.FilePath || reversed.FilePath == second.FilePath {
+		t.Fatal("different merge jobs share an output path")
+	}
+}
+
 func TestCancelMergeStopsProcessAndPreservesSegments(t *testing.T) {
 	merger := &Merger{enableFFmpeg: true, ffmpegPath: testFFmpegPath(t)}
 	dir := t.TempDir()

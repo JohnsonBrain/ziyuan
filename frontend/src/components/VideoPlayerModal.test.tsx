@@ -189,6 +189,44 @@ describe('VideoPlayerModal interactions', () => {
     expect(hlsMock.instances[1].lastSource).toBe('https://cdn.example.com/t/2.m3u8');
   });
 
+  it('lets viewers browse other episode groups and follows playback across a boundary', () => {
+    const episodes = Array.from({ length: 41 }, (_, index) => ({
+      name: `第${index + 1}集`,
+      url: `https://cdn.example.com/${index + 1}.m3u8`,
+    }));
+    const series = { ...detail, playlists: [{ ...detail.playlists[0], episodes }] };
+    const view = render(<VideoPlayerModal detail={series} onClose={vi.fn()} />);
+    fireEvent.click(view.getByText('21-40集'));
+    fireEvent.click(view.getByTitle('第40集'));
+    expect(hlsMock.instances[1].lastSource).toBe(episodes[39].url);
+    fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
+    expect(view.getByTitle('第41集')).toBeTruthy();
+    expect(view.queryByTitle('第39集')).toBeNull();
+  });
+
+  it('flushes the old episode before HLS clears its position', () => {
+    const view = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    const video = getVideo(view.container);
+    video.currentTime = 41;
+    hlsMock.instances[0].destroy = () => { video.currentTime = 0; };
+    fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
+    expect(memoryStorage.getItem('zy_prog_v1_第1集')).toBe('41');
+    expect(memoryStorage.getItem('zy_prog_v1_第2集')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith('/api/history', expect.objectContaining({
+      body: expect.stringContaining('"episodeName":"第1集"'),
+    }));
+  });
+
+  it('saves the final position before the player is removed', () => {
+    const view = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    getVideo(view.container).currentTime = 47;
+    view.unmount();
+    expect(memoryStorage.getItem('zy_prog_v1_第1集')).toBe('47');
+    expect(fetchMock).toHaveBeenCalledWith('/api/history', expect.objectContaining({
+      body: expect.stringContaining('"progressSeconds":47'),
+    }));
+  });
+
   it('ignores late history from the previous episode after restoring the next one', async () => {
     let finishFirst!: (history: HistoryEntry[]) => void;
     const first = new Promise<HistoryEntry[]>((resolve) => { finishFirst = resolve; });

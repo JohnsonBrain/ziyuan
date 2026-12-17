@@ -148,4 +148,14 @@ func TestMergeEpisodesRequiresOneSeries(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("missing task: got status %d body %s, want 404", w.Code, w.Body.String())
 	}
+
+	for _, request := range []MergeEpisodesReq{
+		{Title: "剧集B", TaskIDs: []string{"merge-a1", "merge-a2"}},
+		{Title: "剧集A", TaskIDs: []string{"merge-a1", "merge-a1"}},
+	} {
+		response := sendJSON(t, r, http.MethodPost, "/api/downloads/merge-episodes", request)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid merge %+v: got %d, want 400", request, response.Code)
+		}
+	}
 }

@@ -299,7 +299,7 @@ func TestClaimAutoMergeBatch(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ids, claimed, claimErr := db.ClaimAutoMergeBatch(batchID, "u1")
+			ids, claimed, claimErr := db.ClaimAutoMergeBatch(batchID, "u1", "Test Drama")
 			if claimErr != nil {
 				t.Errorf("unexpected error on claim: %v", claimErr)
 				return
@@ -322,7 +322,7 @@ func TestClaimAutoMergeBatch(t *testing.T) {
 	}
 
 	// Subsequent claim must yield claimed=false
-	ids, claimed, err := db.ClaimAutoMergeBatch(batchID, "u1")
+	ids, claimed, err := db.ClaimAutoMergeBatch(batchID, "u1", "Test Drama")
 	if err != nil || claimed || len(ids) > 0 {
 		t.Fatalf("subsequent claim should return false, got claimed=%v, err=%v", claimed, err)
 	}
@@ -354,7 +354,7 @@ func TestClaimAutoMergeBatch_NaturalOrderAndFileOwnership(t *testing.T) {
 		}
 	}
 
-	claimedIDs, claimed, err := db.ClaimAutoMergeBatch(batchID, "u1")
+	claimedIDs, claimed, err := db.ClaimAutoMergeBatch(batchID, "u1", "Show")
 	if err != nil || !claimed {
 		t.Fatalf("ClaimAutoMergeBatch failed: claimed=%v, err=%v", claimed, err)
 	}

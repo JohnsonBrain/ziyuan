@@ -1,13 +1,11 @@
 package crawler
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -116,33 +114,19 @@ func (a *Aggregator) doGetVideoDetail(ctx context.Context, sourceID string, vodI
 		return nil, fmt.Errorf("http status %d", resp.StatusCode)
 	}
 
-	// Limit response size to 8MB to protect against OOM memory spikes from rogue CMS endpoints
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	videos, err := readCMSVideos(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-
-	// Strip UTF-8 BOM if present
-	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
-
-	var cmsResp model.CMSResponse
-	if err := json.Unmarshal(body, &cmsResp); err != nil {
-		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
-			if xmlResp, xmlErr := ParseXMLCMSResponse(body); xmlErr == nil && xmlResp != nil {
-				cmsResp = *xmlResp
-			} else {
-				return nil, fmt.Errorf("failed to parse response: %w", err)
-			}
-		} else {
-			return nil, fmt.Errorf("failed to parse response: %w", err)
-		}
-	}
-
-	if len(cmsResp.List) == 0 {
+	requestedID := fmt.Sprint(vodID)
+	index := slices.IndexFunc(videos, func(video model.CMSVodItem) bool {
+		return fmt.Sprint(video.VodID) == requestedID
+	})
+	if index < 0 {
 		return nil, fmt.Errorf("video not found in source")
 	}
 
-	item := cmsResp.List[0]
+	item := videos[index]
 	playlists := ParsePlaylists(item.VodPlayFrom, item.VodPlayURL)
 
 	detail := &model.VideoDetail{

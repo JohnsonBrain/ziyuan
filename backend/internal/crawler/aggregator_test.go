@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 	"ziyuan-backend/internal/model"
@@ -130,6 +131,22 @@ func TestSourceDeduplication(t *testing.T) {
 
 	if video.Sources[0].SourceName != "测试资源站" || video.Sources[0].VodRemarks != "全30集" {
 		t.Errorf("Unexpected source data: %+v", video.Sources[0])
+	}
+}
+
+func TestUpgradedMirrorKeepsItsOwnMetadata(t *testing.T) {
+	groups := make(map[string]*model.AggregatedVideo)
+	var order []string
+	mergeVodItemIntoAggregated(groups, &order, model.Source{ID: "first", Name: "mirror", LatencyMs: 900},
+		model.CMSVodItem{VodID: 1, VodName: "show", VodTime: "old"})
+	video := mergeVodItemIntoAggregated(groups, &order, model.Source{ID: "second", Name: "mirror", LatencyMs: 50},
+		model.CMSVodItem{VodID: 2, VodName: "show", VodTime: "new", VodRemarks: "高清"})
+	if len(video.Sources) != 1 {
+		t.Fatalf("duplicate sources: %+v", video.Sources)
+	}
+	source := video.Sources[0]
+	if source.SourceID != "second" || source.VodID != 2 || source.LatencyMs != 50 || source.VodTime != "new" {
+		t.Fatalf("stale mirror metadata: %+v", source)
 	}
 }
 
@@ -353,6 +370,101 @@ func TestSearchTracksSourceChangesAndRecovery(t *testing.T) {
 	}
 	if _, err := agg.GetVideoDetail(ctx, "one", 1); err == nil {
 		t.Fatal("returned cached detail for disabled source")
+	}
+}
+
+func TestCMSResponsesDistinguishFailuresFromEmptySearch(t *testing.T) {
+	aggregator := NewAggregator(nil)
+	source := model.Source{API: "https://example.org/api"}
+	for _, test := range []struct {
+		name  string
+		body  string
+		valid bool
+	}{
+		{"missing list", `{"error":"busy"}`, false},
+		{"rejected", `{"code":0,"list":[]}`, false},
+		{"null list", `{"code":1,"list":null}`, false},
+		{"invalid rows", `{"list":[{}]}`, false},
+		{"invalid ID", `{"list":[{"vod_id":{},"vod_name":"show"}]}`, false},
+		{"oversized", `{"list":[]}` + strings.Repeat(" ", 8*1024*1024), false},
+		{"empty JSON", `{"code":"200","list":[]}`, true},
+		{"empty RSS", `<rss><list recordcount="0"/></rss>`, true},
+		{"empty root", `<root><list recordcount="0"/></root>`, true},
+		{"missing XML rows", `<rss><list recordcount="5"/></rss>`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			aggregator.client.Transport = mockRoundTripper(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(test.body))}, nil
+			})
+			items, err := aggregator.searchSingleSource(context.Background(), source, "show", 1)
+			if (err == nil) != test.valid || len(items) != 0 {
+				t.Fatalf("items = %v, err = %v", items, err)
+			}
+		})
+	}
+}
+
+func TestSearchCooldownOnlyAppliesToFailedEndpoint(t *testing.T) {
+	db, err := storage.InitDB(filepath.Join(t.TempDir(), "cooldown.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := model.Source{ID: "same", API: "https://example.org/old", Enabled: true}
+	if err := db.AddSource(source); err != nil {
+		t.Fatal(err)
+	}
+	aggregator := NewAggregator(db)
+	aggregator.client.Transport = mockRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/old" {
+			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+		}
+		body := `{"code":"1","list":[{"vod_id":1,"vod_name":"show"}]}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for attempt := range 4 {
+		if _, err := aggregator.SearchSources(context.Background(), "show", 1, nil); err == nil {
+			t.Errorf("no sources available on attempt %d, got success", attempt+1)
+		}
+	}
+	source.API = "https://example.org/new"
+	if err := db.ImportSources([]storage.SourceImport{{Source: source}}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := aggregator.SearchSourcesStream(context.Background(), "show", 1, nil, nil)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("replacement endpoint skipped: %v, %v", results, err)
+	}
+}
+
+func TestDetailRequiresSuccessfulResponseWithRequestedVideo(t *testing.T) {
+	db, err := storage.InitDB(filepath.Join(t.TempDir(), "details.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.AddSource(model.Source{ID: "one", API: "https://example.org/", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	aggregator := NewAggregator(db)
+	responses := []string{
+		`{"code":0,"list":[{"vod_id":2,"vod_name":"unavailable"}]}`,
+		`{"code":1,"list":[{"vod_id":1,"vod_name":"another"}]}`,
+		`{"code":1,"list":[{"vod_id":1,"vod_name":"another"},{"vod_id":2,"vod_name":"requested"}]}`,
+	}
+	aggregator.client.Transport = mockRoundTripper(func(*http.Request) (*http.Response, error) {
+		body := responses[0]
+		responses = responses[1:]
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for range 2 {
+		if detail, err := aggregator.GetVideoDetail(context.Background(), "one", "2"); err == nil {
+			t.Fatalf("accepted invalid detail: %+v", detail)
+		}
+	}
+	detail, err := aggregator.GetVideoDetail(context.Background(), "one", "2")
+	if err != nil || detail.VodName != "requested" {
+		t.Fatalf("wrong detail: %+v, %v", detail, err)
 	}
 }
 
