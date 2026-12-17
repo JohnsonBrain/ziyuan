@@ -10,8 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -85,22 +85,32 @@ func (a *Aggregator) checkSourceList(ctx context.Context, endpoint string) (*int
 		if err != nil {
 			return nil, false
 		}
+		if len(list.Videos) > 0 && !slices.ContainsFunc(list.Videos, func(video xmlVideo) bool {
+			return validCMSVideoID(video.ID)
+		}) {
+			return nil, false
+		}
 		return list.RecordCount, true
 	}
 
 	var result struct {
-		Code  json.Number `json:"code"`
-		Total json.Number `json:"total"`
+		Code  json.RawMessage `json:"code"`
+		Total json.Number     `json:"total"`
 		List  []struct {
-			ID   any    `json:"vod_id"`
-			Name string `json:"vod_name"`
+			ID any `json:"vod_id"`
 		} `json:"list"`
 	}
-	if json.Unmarshal(body, &result) != nil || result.List == nil ||
-		(result.Code != "" && !successfulCMSCode(result.Code.String())) {
+	if decodeCMSJSON(body, &result) != nil || result.List == nil || !successfulCMSCode(result.Code) {
 		return nil, false
 	}
-	if len(result.List) > 0 && result.List[0].ID == nil && strings.TrimSpace(result.List[0].Name) == "" {
+	valid := len(result.List) == 0
+	for _, video := range result.List {
+		if validCMSVideoID(video.ID) {
+			valid = true
+			break
+		}
+	}
+	if !valid {
 		return nil, false
 	}
 	if total, err := strconv.Atoi(result.Total.String()); err == nil && total >= 0 {

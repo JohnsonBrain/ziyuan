@@ -1,4 +1,32 @@
 import type { AggregatedVideo } from '../types';
+import { deduplicateSources } from './source';
+
+export function mergeSearchResults(byTitle: Map<string, AggregatedVideo>, incoming: AggregatedVideo[]): boolean {
+  let changed = false;
+  for (const item of incoming) {
+    const title = item.title.trim().toLowerCase();
+    const previous = byTitle.get(title);
+    if (!previous) {
+      byTitle.set(title, { ...item, sources: deduplicateSources(item.sources) });
+      changed = true;
+      continue;
+    }
+    const sources = deduplicateSources([...item.sources, ...previous.sources]);
+    const sameSources = sources.length === previous.sources.length && sources.every((source, index) => {
+      const old = previous.sources[index];
+      return source.sourceId === old.sourceId && source.vodId === old.vodId &&
+        source.vodRemarks === old.vodRemarks && source.vodTime === old.vodTime &&
+        source.sourceName === old.sourceName && source.latencyMs === old.latencyMs;
+    });
+    const poster = previous.poster || item.poster;
+    const actor = previous.actor || item.actor;
+    const content = previous.content || item.content;
+    if (sameSources && poster === previous.poster && actor === previous.actor && content === previous.content) continue;
+    byTitle.set(title, { ...previous, sources, poster, actor, content });
+    changed = true;
+  }
+  return changed;
+}
 
 /** Smart semantic category mapping bridging upstream CMS subgenre tags. */
 export function matchCategory(typeName: string, category: string): boolean {

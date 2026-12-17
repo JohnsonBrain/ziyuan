@@ -234,36 +234,63 @@ func readCMSVideos(reader io.Reader) ([]model.CMSVodItem, error) {
 		}
 		videos = response.List
 	} else {
-		var response model.CMSResponse
-		if err := json.Unmarshal(body, &response); err != nil {
+		var response struct {
+			Code json.RawMessage    `json:"code"`
+			List []model.CMSVodItem `json:"list"`
+		}
+		if err := decodeCMSJSON(body, &response); err != nil {
 			return nil, err
 		}
-		if response.List == nil || (response.Code != nil && !successfulCMSCode(fmt.Sprint(response.Code))) {
+		if response.List == nil || !successfulCMSCode(response.Code) {
 			return nil, fmt.Errorf("invalid CMS list response")
 		}
 		videos = response.List
 	}
 	valid := slices.DeleteFunc(videos, func(video model.CMSVodItem) bool {
-		if strings.TrimSpace(video.VodName) == "" {
-			return true
-		}
-		switch id := video.VodID.(type) {
-		case string:
-			return strings.TrimSpace(id) == ""
-		case float64:
-			return false
-		default:
-			return true
-		}
+		return !validCMSVideoID(video.VodID) || strings.TrimSpace(video.VodName) == ""
 	})
 	if len(videos) > 0 && len(valid) == 0 {
 		return nil, fmt.Errorf("CMS list has no usable video records")
 	}
+	const maxSafeInteger = 1<<53 - 1
+	for index := range valid {
+		if id, numeric := valid[index].VodID.(json.Number); numeric {
+			if value, err := id.Int64(); err != nil || value > maxSafeInteger {
+				valid[index].VodID = id.String()
+			}
+		}
+	}
 	return valid, nil
 }
 
-func successfulCMSCode(code string) bool {
-	return code == "1" || code == "200"
+func decodeCMSJSON(body []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(body[decoder.InputOffset():])) != 0 {
+		return fmt.Errorf("unexpected data after CMS response")
+	}
+	return nil
+}
+
+func successfulCMSCode(code json.RawMessage) bool {
+	switch string(code) {
+	case "", "1", "200", `"1"`, `"200"`:
+		return true
+	}
+	return false
+}
+
+func validCMSVideoID(value any) bool {
+	switch id := value.(type) {
+	case string:
+		return strings.TrimSpace(id) != ""
+	case json.Number:
+		return !strings.ContainsAny(id.String(), ".eE-")
+	}
+	return false
 }
 
 func parseXMLList(data []byte) (*xmlList, error) {

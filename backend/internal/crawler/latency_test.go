@@ -30,6 +30,9 @@ func TestSourceLatencyRequiresCMSList(t *testing.T) {
 		{"html", 200, "<html>blocked</html>", false, 42},
 		{"invalid", 200, `{"error":"blocked"}`, false, 42},
 		{"denied", 200, `{"code":0,"list":[],"total":100}`, false, 42},
+		{"null-code", 200, `{"code":null,"list":[]}`, false, 42},
+		{"invalid-id", 200, `{"list":[{"vod_id":{},"vod_name":"show"}]}`, false, 42},
+		{"mixed", 200, `{"list":[{},{"vod_id":1000000}],"total":2}`, true, 2},
 		{"redirect", 302, `{"list":[]}`, false, 42},
 		{"truncated", 200, `{"list":[`, false, 42},
 		{"empty", 200, `{"code":1,"list":[],"total":0}`, true, 0},
@@ -37,6 +40,7 @@ func TestSourceLatencyRequiresCMSList(t *testing.T) {
 		{"xml", 200, `<rss><list recordcount="78"><video><id>1</id></video></list></rss>`, true, 78},
 		{"empty-xml", 200, `<rss><list recordcount="0"/></rss>`, true, 0},
 		{"invalid-xml", 200, `<rss><list recordcount="123"/></rss>`, false, 42},
+		{"invalid-xml-video", 200, `<rss><list><video/></list></rss>`, false, 42},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			src := model.Source{ID: test.name, API: "https://example.org/" + test.name, TotalResources: 42}

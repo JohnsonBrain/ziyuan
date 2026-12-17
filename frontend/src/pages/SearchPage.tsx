@@ -33,7 +33,7 @@ import { VideoCard } from '../components/VideoCard';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { deduplicateSources } from '../utils/source';
-import { filterAndSortResults } from '../utils/searchResults';
+import { filterAndSortResults, mergeSearchResults } from '../utils/searchResults';
 import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
 import { WatchHistorySection } from '../components/search/WatchHistorySection';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -580,47 +580,6 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
     const titleMap = new Map<string, AggregatedVideo>();
 
-    const updateResultsWithBatch = (newItems: AggregatedVideo[]) => {
-      let changed = false;
-      for (const item of newItems) {
-        const normTitle = item.title.trim().toLowerCase();
-        if (titleMap.has(normTitle)) {
-          const existing = titleMap.get(normTitle)!;
-          const combinedSources = deduplicateSources([...item.sources, ...existing.sources]);
-          const posterUpdated = !existing.poster && Boolean(item.poster);
-          const actorUpdated = !existing.actor && Boolean(item.actor);
-          const contentUpdated = !existing.content && Boolean(item.content);
-          const sourcesChanged = combinedSources.length !== existing.sources.length ||
-            combinedSources.some((source, index) => {
-              const previous = existing.sources[index];
-              return source.sourceId !== previous.sourceId || source.vodId !== previous.vodId ||
-                source.vodRemarks !== previous.vodRemarks || source.vodTime !== previous.vodTime ||
-                source.sourceName !== previous.sourceName || source.latencyMs !== previous.latencyMs;
-            });
-
-          if (sourcesChanged || posterUpdated || actorUpdated || contentUpdated) {
-            titleMap.set(normTitle, {
-              ...existing,
-              sources: combinedSources,
-              poster: existing.poster || item.poster,
-              actor: existing.actor || item.actor,
-              content: existing.content || item.content,
-            });
-            changed = true;
-          }
-        } else {
-          titleMap.set(normTitle, {
-            ...item,
-            sources: deduplicateSources(item.sources),
-          });
-          changed = true;
-        }
-      }
-      if (changed) {
-        setResults(Array.from(titleMap.values()));
-      }
-    };
-
     try {
       await api.searchVideosStream(q, {
         page: 1,
@@ -632,8 +591,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
             total: ev.totalSources,
             source: ev.source,
           });
-          if (ev.items && ev.items.length > 0) {
-            updateResultsWithBatch(ev.items);
+          if (ev.items?.length && mergeSearchResults(titleMap, ev.items)) {
+            setResults(Array.from(titleMap.values()));
           }
         },
         onDone: () => {
@@ -709,10 +668,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     try {
       const data = await api.searchVideos(submittedKeyword, nextPage, [], controller.signal);
       if (controller.signal.aborted) return;
-      const newItems = (data.results || []).map((v) => ({
-        ...v,
-        sources: deduplicateSources(v.sources),
-      }));
+      const newItems = data.results || [];
 
       if (newItems.length === 0) {
         // Sources paginate sparsely: one empty page does not mean the catalogue is
@@ -732,24 +688,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
         for (const item of resultsRef.current) {
           titleMap.set(item.title.trim().toLowerCase(), item);
         }
-        let addedCount = 0;
-        for (const item of newItems) {
-          const normTitle = item.title.trim().toLowerCase();
-          if (titleMap.has(normTitle)) {
-            const existing = titleMap.get(normTitle)!;
-            const combinedSources = deduplicateSources([...existing.sources, ...item.sources]);
-            titleMap.set(normTitle, {
-              ...existing,
-              sources: combinedSources,
-              poster: existing.poster || item.poster,
-              actor: existing.actor || item.actor,
-              content: existing.content || item.content,
-            });
-          } else {
-            titleMap.set(normTitle, item);
-            addedCount++;
-          }
-        }
+        const previousCount = titleMap.size;
+        mergeSearchResults(titleMap, newItems);
+        const addedCount = titleMap.size - previousCount;
         const merged = Array.from(titleMap.values());
         resultsRef.current = merged;
         setResults(merged);

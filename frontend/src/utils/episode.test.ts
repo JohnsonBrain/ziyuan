@@ -44,6 +44,9 @@ describe('parseEpisodeNum', () => {
   });
 
   it('ignores resolution tokens in the fallback', () => {
+    expect(parseEpisodeNum('360')).toBe(360);
+    expect(parseEpisodeNum('2024 360集')).toBe(360);
+    expect(compareEpisodeNames('360', '361')).toBeLessThan(0);
     expect(parseEpisodeNum('1080P')).toBeNull();
     expect(parseEpisodeNum('2160p')).toBeNull();
     expect(parseEpisodeNum('720p 05')).toBe(5);

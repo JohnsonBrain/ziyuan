@@ -38,6 +38,7 @@ export const parseChineseNumber = (s: string): number => {
 
 export const parseEpisodeNum = (ep: string): number | null => {
   if (!ep) return null;
+  if (/^\d+$/.test(ep.trim())) return Number(ep);
   // 1. Explicit episode prefix or suffix marker, e.g. "第01集", "第1期", "EP02", "E3", "01集", "02话"
   const mPrefixed = ep.match(/(?:第|ep|e)\s*(\d+)/i) || ep.match(/(\d+)\s*(?:集|话|期|回)/i);
   if (mPrefixed && mPrefixed[1]) {

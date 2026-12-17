@@ -85,4 +85,9 @@ it('uses an upgraded stream source even when the source count is unchanged', asy
   render(<SearchPage onGoToDownloads={vi.fn()} />);
   await submit('测试剧');
   expect(screen.getByTitle(/测试源.*高清/)).toBeTruthy();
+  const refreshed = video('测试剧', '高清');
+  refreshed.sources[0].latencyMs = 36;
+  vi.mocked(api.searchVideos).mockResolvedValueOnce({ total: 1, results: [refreshed] });
+  fireEvent.click(screen.getByText(/抓取采集站第 2 页/));
+  expect(await screen.findByTitle(/测试源.*高清.*36ms/)).toBeTruthy();
 });

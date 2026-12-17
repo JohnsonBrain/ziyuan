@@ -383,6 +383,8 @@ func TestCMSResponsesDistinguishFailuresFromEmptySearch(t *testing.T) {
 	}{
 		{"missing list", `{"error":"busy"}`, false},
 		{"rejected", `{"code":0,"list":[]}`, false},
+		{"null code", `{"code":null,"list":[]}`, false},
+		{"trailing data", `{"list":[]}{"list":[]}`, false},
 		{"null list", `{"code":1,"list":null}`, false},
 		{"invalid rows", `{"list":[{}]}`, false},
 		{"invalid ID", `{"list":[{"vod_id":{},"vod_name":"show"}]}`, false},
@@ -451,6 +453,8 @@ func TestDetailRequiresSuccessfulResponseWithRequestedVideo(t *testing.T) {
 		`{"code":0,"list":[{"vod_id":2,"vod_name":"unavailable"}]}`,
 		`{"code":1,"list":[{"vod_id":1,"vod_name":"another"}]}`,
 		`{"code":1,"list":[{"vod_id":1,"vod_name":"another"},{"vod_id":2,"vod_name":"requested"}]}`,
+		`{"code":1,"list":[{"vod_id":1000000,"vod_name":"large ID"}]}`,
+		`{"code":1,"list":[{"vod_id":9007199254740993,"vod_name":"exact ID"}]}`,
 	}
 	aggregator.client.Transport = mockRoundTripper(func(*http.Request) (*http.Response, error) {
 		body := responses[0]
@@ -465,6 +469,14 @@ func TestDetailRequiresSuccessfulResponseWithRequestedVideo(t *testing.T) {
 	detail, err := aggregator.GetVideoDetail(context.Background(), "one", "2")
 	if err != nil || detail.VodName != "requested" {
 		t.Fatalf("wrong detail: %+v, %v", detail, err)
+	}
+	detail, err = aggregator.GetVideoDetail(context.Background(), "one", "1000000")
+	if err != nil || detail.VodName != "large ID" {
+		t.Fatalf("large numeric ID failed to match: %+v, %v", detail, err)
+	}
+	detail, err = aggregator.GetVideoDetail(context.Background(), "one", "9007199254740993")
+	if err != nil || detail.VodID != "9007199254740993" {
+		t.Fatalf("unsafe JavaScript integer must be sent as a string: %+v, %v", detail, err)
 	}
 }
 

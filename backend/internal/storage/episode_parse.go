@@ -8,6 +8,7 @@ import (
 
 var (
 	epRegexPrefixed = regexp.MustCompile(`(?i)(?:第|ep|e)\s*(\d+)`)
+	epRegexSuffixed = regexp.MustCompile(`(\d+)\s*(?:集|话|期|回)`)
 	epRegexGeneral  = regexp.MustCompile(`(\d+)`)
 	resolutionRegex = regexp.MustCompile(`(?i)(?:1080|720|2160|480|360|4k|2k)[pP]?`)
 	epRegexChinese  = regexp.MustCompile(`(?i)(?:第\s*([零一二两三四五六七八九十百千]+)(?:\s*(?:集|话|期|回))?|([零一二两三四五六七八九十百千]+)\s*(?:集|话|期|回))`)
@@ -56,10 +57,15 @@ func parseChineseNumber(s string) int {
 }
 
 func extractEpisodeNumber(ep string) int {
-	if m := epRegexPrefixed.FindStringSubmatch(ep); len(m) > 1 {
-		if val, err := strconv.Atoi(m[1]); err == nil {
-			return val
+	for _, pattern := range []*regexp.Regexp{epRegexPrefixed, epRegexSuffixed} {
+		if match := pattern.FindStringSubmatch(ep); len(match) > 1 {
+			if number, err := strconv.Atoi(match[1]); err == nil {
+				return number
+			}
 		}
+	}
+	if number, err := strconv.Atoi(strings.TrimSpace(ep)); err == nil && number >= 0 {
+		return number
 	}
 	if m := epRegexChinese.FindStringSubmatch(ep); len(m) > 0 {
 		cnStr := m[1]

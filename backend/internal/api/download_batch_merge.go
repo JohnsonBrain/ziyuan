@@ -162,7 +162,7 @@ func (h *DownloadHandler) MergeEpisodes(c *gin.Context) {
 	seen := make(map[string]bool, len(req.TaskIDs))
 	for _, tid := range req.TaskIDs {
 		if seen[tid] {
-			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "合并列表中包含重复的分集任务"})
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "合并列表中包含重复的分集任务", "data": nil})
 			return
 		}
 		seen[tid] = true

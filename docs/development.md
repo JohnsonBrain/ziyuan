@@ -113,6 +113,8 @@ CREATE TABLE IF NOT EXISTS users (
     - `wd`: 搜索关键词（必填）
     - `page`: 分页页码（默认 1）
     - `sources` 可选，多个源 ID 以逗号分隔。为空时按延迟与可用性选择最多 60 个已启用的源。
+  - 搜索和详情接收不超过 8 MiB 的 CMS 响应。JSON 需要提供 `list` 数组，若有 `code` 则接受数字或字符串形式的 `1`、`200`。XML 可用 `recordcount="0"` 表示空列表。视频编号超过 JavaScript 安全整数上限时以字符串返回，客户端应原样传回。
+  - 自动选源时，所有已启用源都在故障冷却期会返回错误。替换源地址后新地址可以立即参与搜索。
   - 返回数据：
     ```json
     {
@@ -146,7 +148,7 @@ CREATE TABLE IF NOT EXISTS users (
 - **`GET /api/detail`**
   - Query 参数：
     - `source_id`: 源 ID
-    - `vod_id`: 该源对应的视频 ID
+    - `vod_id`: 该源对应的视频 ID。上游返回多条记录时只取 ID 匹配的影片，未匹配时返回错误。
   - 返回数据：
     ```json
     {
@@ -183,6 +185,7 @@ CREATE TABLE IF NOT EXISTS users (
 
 - **`POST /api/download/tasks`**
   - 单次最多 150 集。多次请求自动合并时传 `autoMerge: true` 和同一个 `autoMergeBatchId`，前面的请求传 `moreEpisodes: true`，最后一次传 `false`。末批和前面分集的合并关联在同一事务提交。
+  - 自动合并按用户、剧名和批次号分组。同一批次内按集号升序合并，未编号的花絮等内容排在编号分集之后。
   - 请求体：
     ```json
     {
@@ -206,6 +209,8 @@ CREATE TABLE IF NOT EXISTS users (
   - Query 参数 `delete_file=true` 可连同已下载文件一并删除。
 - **`POST /api/download/merge-episodes`**
   - 按用户指定顺序将已完成的分集合并为单个大视频文件。
+  - `taskIds` 需要包含 2 到 500 个不同的同剧任务。`title` 省略或留空时使用首条任务的剧名，填写时须与分集一致。重复 ID 或剧名不一致会返回 HTTP 400。
+  - 同一用户和剧名下，按相同顺序再次提交相同分集会复用正在执行的合并任务。更换分集或调整顺序会生成独立的输出文件。
   - 请求体：
     ```json
     {
