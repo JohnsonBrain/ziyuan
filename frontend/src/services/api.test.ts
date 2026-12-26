@@ -37,6 +37,17 @@ describe('API session responses', () => {
     vi.restoreAllMocks();
   });
 
+  it('never turns an empty selection into a bulk action', async () => {
+    const { api } = await import('./api');
+    await expect(api.batchActionTasks('delete', [])).rejects.toThrow('选择');
+    await expect(api.batchActionTasks('delete')).rejects.toThrow('选择');
+    await expect(api.batchActionTasks('pause', [])).rejects.toThrow('选择');
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValue(Response.json({ code: 200, data: { affected: 0 } }));
+    await api.batchActionTasks('pause');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ action: 'pause', deleteFile: false });
+  });
+
   it('keeps the browser fetch implementation unchanged', async () => {
     await import('./api');
     expect(window.fetch).toBe(fetchMock);

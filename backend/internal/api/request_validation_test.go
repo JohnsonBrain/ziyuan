@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"ziyuan-backend/internal/auth"
+	"ziyuan-backend/internal/downloader"
 	"ziyuan-backend/internal/model"
 	"ziyuan-backend/internal/storage"
 
@@ -106,6 +107,68 @@ func TestSaveHistoryBoundsClientPayload(t *testing.T) {
 	}
 	if got := decodeData(t, w)["progressSeconds"].(float64); got != 120 {
 		t.Fatalf("progressSeconds = %v, want it clamped to the duration 120", got)
+	}
+}
+
+func TestBatchActionRequiresUnambiguousSelection(t *testing.T) {
+	user := validationUser()
+	db := newAuditDB(t)
+	settings, err := db.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.DownloadDir = t.TempDir()
+	if err := db.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	manager := downloader.NewManager(db)
+	t.Cleanup(manager.Shutdown)
+	r := gin.New()
+	r.POST("/batch", func(c *gin.Context) {
+		c.Set(auth.ContextUserKey, user)
+		NewDownloadHandler(db, manager).BatchAction(c)
+	})
+	for _, id := range []string{"a", "b"} {
+		task := &model.DownloadTask{ID: id, UserID: user.ID, Status: model.StatusCompleted}
+		if err := db.SaveTask(task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, payload := range []map[string]any{
+		{"action": "delete"},
+		{"action": "delete", "taskIds": []string{}},
+		{"action": "delete", "taskIds": nil},
+		{"action": "pause", "taskIds": []string{}},
+		{"action": "retry", "taskIds": nil},
+	} {
+		w := sendJSON(t, r, http.MethodPost, "/batch", payload)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%v returned %d", payload, w.Code)
+		}
+	}
+	for _, id := range []string{"a", "b"} {
+		if _, err := db.GetTaskByID(id); err != nil {
+			t.Fatalf("lost task %s: %v", id, err)
+		}
+	}
+	for _, payload := range []map[string]any{
+		{"action": "pause"},
+		{"action": "delete", "taskIds": []string{"a"}},
+	} {
+		if w := sendJSON(t, r, http.MethodPost, "/batch", payload); w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if tasks, err := db.GetTasksByUser(user.ID); err != nil || len(tasks) != 1 || tasks[0].ID != "b" {
+		t.Fatalf("unexpected remaining tasks %v, %v", tasks, err)
+	}
+	w := sendJSON(t, r, http.MethodPost, "/batch?status=completed", map[string]any{"action": "delete", "taskIds": []string{}})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty selection with status returned %d", w.Code)
+	}
+	w = sendJSON(t, r, http.MethodPost, "/batch?status=completed", map[string]any{"action": "delete"})
+	if w.Code != http.StatusOK || decodeData(t, w)["affected"] != float64(1) {
+		t.Fatalf("explicit status: %s", w.Body.String())
 	}
 }
 

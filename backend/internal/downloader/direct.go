@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
-	"time"
 )
 
 // isSuspiciousHTML checks if a small downloaded chunk contains HTML tags indicating an anti-spider or error page
@@ -97,19 +95,10 @@ func (p *WorkerPool) DownloadDirectFile(
 	var file *os.File
 	var totalBytes int64
 	var rangeLength int64
-	var stalled atomic.Bool
-	stallTimer := time.AfterFunc(directDownloadStallTimeout, func() {
-		stalled.Store(true)
-		cancelAttempt()
-	})
-	defer stallTimer.Stop()
-	body := bufio.NewReader(&watchdogReader{r: resp.Body, onProgress: func() { stallTimer.Reset(directDownloadStallTimeout) }})
+	body := bufio.NewReader(&watchdogReader{r: resp.Body, timeout: directDownloadStallTimeout, cancel: cancelAttempt})
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
 		prefix, peekErr := body.Peek(512)
 		if peekErr != nil && peekErr != io.EOF {
-			if stalled.Load() {
-				return fmt.Errorf("direct download timeout: %w", peekErr)
-			}
 			return peekErr
 		}
 		if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") || isSuspiciousHTMLBytes(prefix) {
@@ -187,8 +176,6 @@ func (p *WorkerPool) DownloadDirectFile(
 		onProgress(startOffset, totalBytes, 0)
 	}
 
-	// Stall watchdog: abort only after a period of zero received bytes. Any progress
-	// resets the timer, so multi-hour downloads are no longer capped by a total timeout.
 	throttled := &ThrottledReader{r: body, limiter: p.speedLimiter, ctx: attemptCtx}
 	bufWriter := bufio.NewWriterSize(file, 64*1024)
 
@@ -224,11 +211,6 @@ func (p *WorkerPool) DownloadDirectFile(
 				break
 			}
 			_ = bufWriter.Flush()
-			if stalled.Load() {
-				// Contains "timeout" so the manager treats it as a transient error and
-				// retries with HTTP Range resume from the current .part offset.
-				return fmt.Errorf("direct download timeout: upstream sent no data for %s", directDownloadStallTimeout)
-			}
 			return rErr
 		}
 	}

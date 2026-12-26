@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -120,16 +121,24 @@ func (tr *ThrottledReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// watchdogReader triggers a callback to reset read activity deadlines on data receipt
+// Only time blocked network reads. Local writes and waits for shared bandwidth
+// can legitimately take longer than the upstream stall timeout.
 type watchdogReader struct {
-	r          io.Reader
-	onProgress func()
+	r       io.Reader
+	timeout time.Duration
+	cancel  context.CancelFunc
+	timer   *time.Timer
 }
 
 func (w *watchdogReader) Read(p []byte) (int, error) {
+	if w.timer == nil {
+		w.timer = time.AfterFunc(w.timeout, w.cancel)
+	} else {
+		w.timer.Reset(w.timeout)
+	}
 	n, err := w.r.Read(p)
-	if n > 0 && w.onProgress != nil {
-		w.onProgress()
+	if !w.timer.Stop() {
+		return n, fmt.Errorf("upstream read timeout after %s: %w", w.timeout, context.DeadlineExceeded)
 	}
 	return n, err
 }

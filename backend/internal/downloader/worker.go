@@ -215,18 +215,10 @@ func (p *WorkerPool) downloadSingleSegment(
 			}
 		}
 
-		// Stall detector watchdog: abort segment attempt if upstream CDN stops sending bytes for 10s.
-		// Using time.AfterFunc with Reset eliminates goroutines and ticker channels for every segment chunk attempt.
 		attemptCtx, cancelAttempt := context.WithCancel(ctx)
-		stallTimer := time.AfterFunc(10*time.Second, cancelAttempt)
-		stopWatchdog := func() {
-			stallTimer.Stop()
-			cancelAttempt()
-		}
-
 		req, err := http.NewRequestWithContext(attemptCtx, "GET", seg.URL, nil)
 		if err != nil {
-			stopWatchdog()
+			cancelAttempt()
 			lastErr = err
 			continue
 		}
@@ -235,16 +227,26 @@ func (p *WorkerPool) downloadSingleSegment(
 			req.Header.Set("Range", "bytes="+seg.Range.bounds())
 		}
 
+		// Bound the connection and header phase separately from body reads.
+		headerTimer := time.AfterFunc(10*time.Second, cancelAttempt)
 		resp, err := p.client.Do(req)
+		if !headerTimer.Stop() && ctx.Err() == nil {
+			if err == nil {
+				resp.Body.Close()
+			}
+			cancelAttempt()
+			lastErr = fmt.Errorf("segment response timeout: %w", context.DeadlineExceeded)
+			continue
+		}
 		if err != nil {
-			stopWatchdog()
+			cancelAttempt()
 			lastErr = err
 			continue
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			resp.Body.Close()
-			stopWatchdog()
+			cancelAttempt()
 			lastErr = fmt.Errorf("http status %d (upstream busy/rate limited)", resp.StatusCode)
 			// Cool-off pause before retrying
 			select {
@@ -257,17 +259,12 @@ func (p *WorkerPool) downloadSingleSegment(
 
 		if err := seg.Range.validateResponse(resp); err != nil {
 			resp.Body.Close()
-			stopWatchdog()
+			cancelAttempt()
 			lastErr = err
 			continue
 		}
 
-		var reader io.Reader = &watchdogReader{
-			r: resp.Body,
-			onProgress: func() {
-				stallTimer.Reset(10 * time.Second)
-			},
-		}
+		var reader io.Reader = &watchdogReader{r: resp.Body, timeout: 10 * time.Second, cancel: cancelAttempt}
 		if p.speedLimiter != nil {
 			reader = &ThrottledReader{r: reader, limiter: p.speedLimiter, ctx: attemptCtx}
 		}
@@ -282,7 +279,7 @@ func (p *WorkerPool) downloadSingleSegment(
 			tmpFile, err := os.OpenFile(partFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
 			if err != nil {
 				resp.Body.Close()
-				stopWatchdog()
+				cancelAttempt()
 				lastErr = err
 				continue
 			}
@@ -296,7 +293,7 @@ func (p *WorkerPool) downloadSingleSegment(
 				err = closeErr
 			}
 			resp.Body.Close()
-			stopWatchdog()
+			cancelAttempt()
 
 			if err != nil {
 				_ = os.Remove(partFile)
@@ -330,7 +327,7 @@ func (p *WorkerPool) downloadSingleSegment(
 		// answering a single segment request with an unbounded body.
 		data, err := io.ReadAll(io.LimitReader(reader, maxEncryptedSegmentBytes+1))
 		resp.Body.Close()
-		stopWatchdog()
+		cancelAttempt()
 		if err != nil {
 			lastErr = err
 			continue

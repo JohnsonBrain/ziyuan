@@ -1,10 +1,5 @@
-import {
-  getErrorMessage } from '../utils/error';
-import React,
-  { useEffect,
-  useState,
-  useMemo,
-  useRef } from 'react';
+import { getErrorMessage } from '../utils/error';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import {
   Download,
   Pause,
@@ -65,6 +60,23 @@ type FilterTab = 'all' | 'downloading' | 'completed' | 'failed' | 'other';
 type SortByField = 'createdAt' | 'progress' | 'speed' | 'size' | 'title';
 type SortOrder = 'desc' | 'asc';
 
+function applyTaskEvent(task: DownloadTask, event: DownloadEvent): DownloadTask {
+  const speedBytesSec = event.speedBytesSec ?? task.speedBytesSec;
+  const downloadedSegments = event.downloadedSegments ?? task.downloadedSegments;
+  const totalSegments = event.totalSegments ?? task.totalSegments;
+  const totalBytes = event.totalBytes ?? task.totalBytes;
+  const errorMsg = event.errorMsg ?? task.errorMsg;
+  if (
+    task.status === event.status && Math.abs(task.progress - event.progress) < 0.05 &&
+    task.speedBytesSec === speedBytesSec && task.downloadedSegments === downloadedSegments &&
+    task.totalSegments === totalSegments && task.totalBytes === totalBytes && task.errorMsg === errorMsg
+  ) return task;
+  return {
+    ...task, status: event.status, progress: event.progress, speedBytesSec, downloadedSegments,
+    totalSegments, totalBytes, errorMsg,
+  };
+}
+
 export const DownloadsPage: React.FC = () => {
   const { user, isAdmin, openLoginModal } = useAuth();
   const { success, error, info } = useToast();
@@ -83,11 +95,13 @@ export const DownloadsPage: React.FC = () => {
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
   useEffect(() => {
+    if (searchText === debouncedSearchText) return;
     const timer = setTimeout(() => {
       setDebouncedSearchText(searchText);
+      setCurrentPage(1);
     }, 250);
     return () => clearTimeout(timer);
-  }, [searchText]);
+  }, [searchText, debouncedSearchText]);
 
   // View mode: 'grouped' (按剧集折叠/聚合视图) vs 'flat' (平铺列表视图)
   const [viewMode, setViewMode] = useState<'grouped' | 'flat'>(() => {
@@ -127,18 +141,13 @@ export const DownloadsPage: React.FC = () => {
   const [pageSize, setPageSize] = useState(10);
   const [totalServerTasks, setTotalServerTasks] = useState<number | null>(null);
   const isServerPaged = (filterTab === 'completed' || filterTab === 'failed') && totalServerTasks !== null;
-  const currentPageRef = useRef(currentPage);
-  currentPageRef.current = currentPage;
-  const pageSizeRef = useRef(pageSize);
-  pageSizeRef.current = pageSize;
-  const debouncedSearchTextRef = useRef(debouncedSearchText);
-  debouncedSearchTextRef.current = debouncedSearchText;
+  const liveUpdatesRef = useRef<Map<string, DownloadEvent>>();
   // Mirror of the task list so the batched SSE flush can compute the next state
   // without doing work inside a setTasks updater (React runs updaters during render).
   const tasksRef = useRef<DownloadTask[]>(tasks);
   tasksRef.current = tasks;
-  // Sequence number for list requests, so a stale response cannot overwrite a newer one.
-  const fetchSeqRef = useRef(0);
+  // Only the most recent request may publish a list or disk snapshot.
+  const activeRequest = useRef<symbol>();
   // Short-lived, media-only credential for /downloads URLs (see api.getMediaToken).
   const mediaTokenRef = useRef<string | null>(null);
 
@@ -152,14 +161,6 @@ export const DownloadsPage: React.FC = () => {
   const [showSpeedModal, setShowSpeedModal] = useState(false);
   const [editingSpeed, setEditingSpeed] = useState<number>(0);
   const [savingSpeed, setSavingSpeed] = useState(false);
-
-  useEffect(() => {
-    api.getDiskSpace().then((s) => {
-      if (s && s.maxDownloadSpeedMB !== undefined) {
-        setMaxDownloadSpeedMB(s.maxDownloadSpeedMB);
-      }
-    }).catch(() => {});
-  }, []);
 
   const handleOpenSpeedModal = () => {
     setEditingSpeed(maxDownloadSpeedMB);
@@ -268,10 +269,11 @@ export const DownloadsPage: React.FC = () => {
     downloadDir?: string;
   } | null>(null);
 
-  const fetchDiskSpace = async () => {
+  const fetchDiskSpace = async (request: symbol) => {
     if (!user) return;
     try {
       const data = await api.getDiskSpace();
+      if (request !== activeRequest.current) return;
       setDiskSpaceData(data);
       if (data && data.maxDownloadSpeedMB !== undefined) {
         setMaxDownloadSpeedMB(data.maxDownloadSpeedMB);
@@ -279,38 +281,30 @@ export const DownloadsPage: React.FC = () => {
     } catch (_) {}
   };
 
-  const fetchTasks = async (
-    overrideTab = filterTab,
-    page = currentPage,
-    size = pageSize,
-    searchQuery = debouncedSearchText
-  ) => {
-    // Fast tab switches, SSE resyncs and auth changes can leave several list requests in
-    // flight at once. Without a sequence number a slow, older response used to land last
-    // and replace the list of the tab the user had already moved to.
-    const seq = ++fetchSeqRef.current;
+  const fetchTasks = async () => {
+    const request = Symbol();
+    activeRequest.current = request;
+    liveUpdatesRef.current = undefined;
     if (!user) {
       setTasks([]);
       setLoading(false);
       return;
     }
     try {
-      if (overrideTab === 'completed' || overrideTab === 'failed') {
+      if (filterTab === 'completed' || filterTab === 'failed') {
         const pagedData = await api.getDownloadTasksPaged({
-          page,
-          limit: size,
-          status: overrideTab,
-          kw: searchQuery.trim() || undefined,
+          page: currentPage,
+          limit: pageSize,
+          status: filterTab,
+          kw: debouncedSearchText.trim() || undefined,
         });
-        if (seq !== fetchSeqRef.current) return;
+        if (request !== activeRequest.current) return;
 
-        const total = pagedData.total ?? 0;
-        const maxPage = pageCount(total, size);
-        if (page > maxPage) {
+        const maxPage = pageCount(pagedData.total ?? 0, pageSize);
+        if (currentPage > maxPage) {
+          // The page effect fetches the corrected page exactly once.
           setCurrentPage(maxPage);
-          if (total > 0) {
-            return fetchTasks(overrideTab, maxPage, size, searchQuery);
-          }
+          return;
         }
 
         setTasks(pagedData.tasks || []);
@@ -318,30 +312,35 @@ export const DownloadsPage: React.FC = () => {
         setTotalServerTasks(pagedData.total ?? null);
         if (pagedData.counts) {
           setTaskCounts(pagedData.counts);
-        } else if (pagedData.total !== undefined && pagedData.total !== null && !searchQuery.trim()) {
+        } else if (pagedData.total !== undefined && pagedData.total !== null && !debouncedSearchText.trim()) {
           setTaskCounts((prev) => ({
             ...prev,
-            [overrideTab]: pagedData.total,
+            [filterTab]: pagedData.total,
           }));
         }
       } else {
+        const updates = new Map<string, DownloadEvent>();
+        liveUpdatesRef.current = updates;
         const data = await api.getDownloadTasks();
-        if (seq !== fetchSeqRef.current) return;
-        setTasks(data || []);
-        tasksRef.current = data || [];
+        if (request !== activeRequest.current) return;
+        const latest = updates.size ? data.map(task => {
+          const event = updates.get(task.id);
+          return event ? applyTaskEvent(task, event) : task;
+        }) : data;
+        setTasks(latest);
+        tasksRef.current = latest;
         setTotalServerTasks(null);
-        if (data) {
-          setTaskCounts(computeTaskCounts(data));
-        }
+        setTaskCounts(computeTaskCounts(latest));
       }
     } catch (err) {
-      if (seq === fetchSeqRef.current) console.error('Failed to fetch tasks:', err);
+      if (request === activeRequest.current) console.error('Failed to fetch tasks:', err);
     } finally {
-      // The recursive re-fetch above bumps the sequence, so only the newest call may
-      // clear the loading state.
-      if (seq === fetchSeqRef.current) setLoading(false);
+      if (request === activeRequest.current) {
+        liveUpdatesRef.current = undefined;
+        setLoading(false);
+      }
     }
-    if (seq === fetchSeqRef.current) fetchDiskSpace();
+    if (request === activeRequest.current) void fetchDiskSpace(request);
   };
 
   // Latest-ref so long-lived listeners (SSE, reconnect, pagination effects) always call
@@ -349,22 +348,19 @@ export const DownloadsPage: React.FC = () => {
   const fetchTasksRef = useRef(fetchTasks);
   fetchTasksRef.current = fetchTasks;
 
-  // Reset pagination to page 1 whenever filter criteria (tab, search query, or page size) change
-  const prevFilterRef = useRef({ filterTab, debouncedSearchText, pageSize });
+  // All, running and waiting share the full list. Only server-paged views
+  // depend on page size, page number and the debounced search query.
+  const serverTab = filterTab === 'completed' || filterTab === 'failed' ? filterTab : null;
+  const serverPage = serverTab ? currentPage : 0;
+  const serverLimit = serverTab ? pageSize : 0;
+  const serverQuery = serverTab ? debouncedSearchText.trim() : '';
   useEffect(() => {
-    if (
-      prevFilterRef.current.filterTab !== filterTab ||
-      prevFilterRef.current.debouncedSearchText !== debouncedSearchText ||
-      prevFilterRef.current.pageSize !== pageSize
-    ) {
-      prevFilterRef.current = { filterTab, debouncedSearchText, pageSize };
-      setCurrentPage(1);
-    }
-  }, [filterTab, debouncedSearchText, pageSize]);
-
-  useEffect(() => {
-    fetchTasksRef.current(filterTab, currentPage, pageSize, debouncedSearchText);
-  }, [filterTab, currentPage, pageSize, debouncedSearchText]);
+    void fetchTasksRef.current();
+    return () => {
+      activeRequest.current = undefined;
+      liveUpdatesRef.current = undefined;
+    };
+  }, [user?.id, serverTab, serverPage, serverLimit, serverQuery]);
 
   useEffect(() => {
     let cancelled = false;
@@ -418,7 +414,7 @@ export const DownloadsPage: React.FC = () => {
       if (refreshUnknownTimer) return;
       refreshUnknownTimer = setTimeout(() => {
         refreshUnknownTimer = null;
-        fetchTasksRef.current(filterTabRef.current, currentPageRef.current, pageSizeRef.current, debouncedSearchTextRef.current);
+        void fetchTasksRef.current();
       }, 1000);
     };
 
@@ -479,32 +475,10 @@ export const DownloadsPage: React.FC = () => {
           return;
         }
 
-        const nextSpeed = event.speedBytesSec ?? existing.speedBytesSec;
-        const nextDownloaded = event.downloadedSegments ?? existing.downloadedSegments;
-        const nextTotal = event.totalSegments ?? existing.totalSegments;
-        const nextBytes = event.totalBytes ?? existing.totalBytes;
-        const nextError = event.errorMsg ?? existing.errorMsg;
-
-        if (
-          existing.status !== event.status ||
-          Math.abs(existing.progress - event.progress) >= 0.05 ||
-          existing.speedBytesSec !== nextSpeed ||
-          existing.downloadedSegments !== nextDownloaded ||
-          existing.totalSegments !== nextTotal ||
-          existing.totalBytes !== nextBytes ||
-          existing.errorMsg !== nextError
-        ) {
+        const next = applyTaskEvent(existing, event);
+        if (next !== existing) {
           hasChanges = true;
-          taskMap.set(taskId, {
-            ...existing,
-            status: event.status,
-            progress: event.progress,
-            speedBytesSec: nextSpeed,
-            downloadedSegments: nextDownloaded,
-            totalSegments: nextTotal,
-            totalBytes: nextBytes,
-            errorMsg: nextError,
-          });
+          taskMap.set(taskId, next);
         }
       });
 
@@ -530,6 +504,7 @@ export const DownloadsPage: React.FC = () => {
 
     const unsubscribe = api.subscribeDownloadEvents((event: DownloadEvent) => {
       if (event.userId && event.userId !== user.id) return;
+      liveUpdatesRef.current?.set(event.taskId, event);
       pendingEvents.set(event.taskId, event);
 
       // Critical transitions (completed / failed / paused) flush immediately for instant responsiveness
@@ -566,14 +541,14 @@ export const DownloadsPage: React.FC = () => {
   useEffect(() => {
     if (!user) return;
     const handleSSEReconnected = () => {
-      fetchTasksRef.current(filterTabRef.current, currentPageRef.current, pageSizeRef.current, debouncedSearchTextRef.current);
+      void fetchTasksRef.current();
     };
     window.addEventListener('zy_sse_reconnected', handleSSEReconnected);
     return () => window.removeEventListener('zy_sse_reconnected', handleSSEReconnected);
-  }, [user, filterTab, currentPage, pageSize]);
+  }, [user]);
 
   useEffect(() => {
-    if (!deletingTasks) return;
+    if (!deletingTasks || deleteOperating) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -582,12 +557,12 @@ export const DownloadsPage: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [deletingTasks]);
+  }, [deletingTasks, deleteOperating]);
 
   const handlePause = async (id: string) => {
     try {
       await api.pauseTask(id);
-      fetchTasks();
+      fetchTasksRef.current();
       info('任务已暂停');
     } catch (err) {
       error(`暂停失败: ${getErrorMessage(err) || err}`);
@@ -597,7 +572,7 @@ export const DownloadsPage: React.FC = () => {
   const handleResume = async (id: string) => {
     try {
       await api.resumeTask(id);
-      fetchTasks();
+      fetchTasksRef.current();
       info('任务已开始调度下载');
     } catch (err) {
       error(`恢复失败: ${getErrorMessage(err) || err}`);
@@ -607,7 +582,7 @@ export const DownloadsPage: React.FC = () => {
   const handleRetry = async (id: string) => {
     try {
       await api.retryTask(id);
-      fetchTasks();
+      fetchTasksRef.current();
       info('任务已加入重试调度队列');
     } catch (err) {
       error(`重试失败: ${getErrorMessage(err) || err}`);
@@ -617,7 +592,7 @@ export const DownloadsPage: React.FC = () => {
   const handleTop = async (id: string) => {
     try {
       await api.topTask(id);
-      fetchTasks();
+      fetchTasksRef.current();
       success('任务已置顶并优先调度下载');
     } catch (err) {
       error(`置顶失败: ${getErrorMessage(err) || err}`);
@@ -633,7 +608,7 @@ export const DownloadsPage: React.FC = () => {
   const handlePauseAll = async () => {
     try {
       const res = await api.batchActionTasks('pause');
-      fetchTasks();
+      fetchTasksRef.current();
       info(`已暂停 ${res.affected} 个下载任务`);
     } catch (err) {
       error(`批量暂停失败: ${getErrorMessage(err) || err}`);
@@ -643,7 +618,7 @@ export const DownloadsPage: React.FC = () => {
   const handleResumeAll = async () => {
     try {
       const res = await api.batchActionTasks('resume');
-      fetchTasks();
+      fetchTasksRef.current();
       success(`已恢复 ${res.affected} 个下载任务`);
     } catch (err) {
       error(`批量恢复失败: ${getErrorMessage(err) || err}`);
@@ -653,7 +628,7 @@ export const DownloadsPage: React.FC = () => {
   const handleRetryAllFailed = async () => {
     try {
       const res = await api.batchActionTasks('retry');
-      fetchTasks();
+      fetchTasksRef.current();
       info(`已将 ${res.affected} 个失败任务重新加入下载调度队列`);
     } catch (err) {
       error(`批量重试失败: ${getErrorMessage(err) || err}`);
@@ -702,66 +677,40 @@ export const DownloadsPage: React.FC = () => {
     );
   };
 
-  const handleClearCompleted = async () => {
-    let completed = tasks.filter((t) => t.status === 'completed');
-    if ((totalServerTasks && totalServerTasks > completed.length) || completed.length < (taskCounts.completed || 0)) {
-      try {
-        const all = await api.getDownloadTasks();
-        completed = all.filter((t) => t.status === 'completed');
-      } catch (_) {}
-    }
-    if (completed.length === 0) {
-      info('当前没有已完成的任务');
-      return;
-    }
-    setDeletingTasks(completed);
-  };
-
-  const handleClearFailed = async () => {
-    let failed = tasks.filter((t) => t.status === 'failed');
-    if ((totalServerTasks && totalServerTasks > failed.length) || failed.length < (taskCounts.failed || 0)) {
-      try {
-        const all = await api.getDownloadTasks();
-        failed = all.filter((t) => t.status === 'failed');
-      } catch (_) {}
-    }
-    if (failed.length === 0) {
-      info('当前没有失败的任务');
-      return;
-    }
-    setDeletingTasks(failed);
-  };
-
-  // Batch actions on selected tasks
-  const handleBatchDeleteSelected = async () => {
-    if (selectedTaskIds.size === 0) return;
-    let selected = tasks.filter((t) => selectedTaskIds.has(t.id));
-    if (selected.length < selectedTaskIds.size) {
-      try {
-        const all = await api.getDownloadTasks();
-        selected = all.filter((t) => selectedTaskIds.has(t.id));
-      } catch (_) {
-        const found = new Set(selected.map((t) => t.id));
-        for (const id of selectedTaskIds) {
-          if (!found.has(id)) {
-            selected.push({
-              id,
-              title: '跨页选中任务',
-              episode: id.slice(0, 8),
-              status: filterTab === 'completed' ? 'completed' : 'pending',
-            } as DownloadTask);
-          }
-        }
+  const handleClearStatus = async (status: 'completed' | 'failed') => {
+    try {
+      const all = await api.getDownloadTasks();
+      const matching = all.filter(task => task.status === status);
+      if (!matching.length) {
+        info(status === 'completed' ? '当前没有已完成的任务' : '当前没有失败的任务');
+        return;
       }
+      setDeletingTasks(matching);
+    } catch (err) {
+      error(`无法核对待清理任务，请重试。${getErrorMessage(err)}`);
     }
-    setDeletingTasks(selected);
+  };
+
+  const handleBatchDeleteSelected = async () => {
+    if (!selectedTaskIds.size) return;
+    try {
+      const all = await api.getDownloadTasks();
+      const selected = all.filter(task => selectedTaskIds.has(task.id));
+      if (selected.length !== selectedTaskIds.size) {
+        error('部分任务已变更，请刷新后重新选择');
+        return;
+      }
+      setDeletingTasks(selected);
+    } catch (err) {
+      error(`无法核对所选任务，请重试。${getErrorMessage(err)}`);
+    }
   };
 
   const handleBatchPauseSelected = async () => {
     if (selectedTaskIds.size === 0) return;
     try {
       const res = await api.batchActionTasks('pause', Array.from(selectedTaskIds));
-      fetchTasks();
+      fetchTasksRef.current();
       info(`已成功暂停选中的 ${res.affected} 个任务`);
     } catch (err) {
       error(`批量暂停失败: ${getErrorMessage(err) || err}`);
@@ -772,7 +721,7 @@ export const DownloadsPage: React.FC = () => {
     if (selectedTaskIds.size === 0) return;
     try {
       const res = await api.batchActionTasks('resume', Array.from(selectedTaskIds));
-      fetchTasks();
+      fetchTasksRef.current();
       success(`已成功开始调度选中的 ${res.affected} 个任务`);
     } catch (err) {
       error(`批量恢复失败: ${getErrorMessage(err) || err}`);
@@ -783,7 +732,7 @@ export const DownloadsPage: React.FC = () => {
     if (selectedTaskIds.size === 0) return;
     try {
       const res = await api.batchActionTasks('retry', Array.from(selectedTaskIds));
-      fetchTasks();
+      fetchTasksRef.current();
       info(`已将选中的 ${res.affected} 个任务重新加入调度队列`);
     } catch (err) {
       error(`批量重试失败: ${getErrorMessage(err) || err}`);
@@ -806,7 +755,7 @@ export const DownloadsPage: React.FC = () => {
       error(`删除失败: ${getErrorMessage(err) || err}`);
     } finally {
       setDeletingTasks(null);
-      void fetchTasks();
+      void fetchTasksRef.current();
       setDeleteOperating(false);
     }
   };
@@ -978,7 +927,7 @@ export const DownloadsPage: React.FC = () => {
 
       if (totalImported > 0) {
         success(`成功批量恢复/导入 ${totalImported} 个下载任务！`);
-        fetchTasks();
+        fetchTasksRef.current();
       } else {
         error('导入任务失败，请检查网络或后端状态');
       }
@@ -1226,7 +1175,7 @@ export const DownloadsPage: React.FC = () => {
     if (activeIds.length === 0) return;
     try {
       const res = await api.batchActionTasks('pause', activeIds);
-      fetchTasks();
+      fetchTasksRef.current();
       info(`已暂停「${seriesTasks[0]?.title}」的 ${res.affected} 个下载任务`);
     } catch (err) {
       error(`暂停失败: ${getErrorMessage(err) || err}`);
@@ -1240,7 +1189,7 @@ export const DownloadsPage: React.FC = () => {
     if (nonCompletedIds.length === 0) return;
     try {
       const res = await api.batchActionTasks('resume', nonCompletedIds);
-      fetchTasks();
+      fetchTasksRef.current();
       success(`已恢复「${seriesTasks[0]?.title}」的 ${res.affected} 个任务调度`);
     } catch (err) {
       error(`恢复失败: ${getErrorMessage(err) || err}`);
@@ -1254,7 +1203,7 @@ export const DownloadsPage: React.FC = () => {
     if (failedIds.length === 0) return;
     try {
       const res = await api.batchActionTasks('retry', failedIds);
-      fetchTasks();
+      fetchTasksRef.current();
       info(`已将「${seriesTasks[0]?.title}」的 ${res.affected} 个失败分集重新加入调度队列`);
     } catch (err) {
       error(`重试失败分集出错: ${getErrorMessage(err) || err}`);
@@ -1434,7 +1383,7 @@ export const DownloadsPage: React.FC = () => {
                 <span>重试全部失败 ({failedCount})</span>
               </button>
               <button
-                onClick={handleClearFailed}
+                onClick={() => handleClearStatus('failed')}
                 className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-500/20 hover:border-rose-500/40 text-xs text-rose-300 hover:text-rose-200 transition active:scale-95 border border-transparent cursor-pointer"
                 title="一键清空所有失败任务记录并释放临时缓存"
               >
@@ -1446,7 +1395,7 @@ export const DownloadsPage: React.FC = () => {
 
           {completedCount > 0 && (
             <button
-              onClick={handleClearCompleted}
+              onClick={() => handleClearStatus('completed')}
               className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 hover:text-white transition active:scale-95 cursor-pointer"
               title="一键安全清空已完成记录（可保留本地视频文件）"
             >
@@ -1483,7 +1432,7 @@ export const DownloadsPage: React.FC = () => {
           />
 
           <button
-            onClick={() => fetchTasks()}
+            onClick={() => fetchTasksRef.current()}
             className="flex items-center space-x-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 hover:text-white transition active:scale-95 cursor-pointer"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -1708,7 +1657,6 @@ export const DownloadsPage: React.FC = () => {
               value={searchText}
               onChange={(e) => {
                 setSearchText(e.target.value);
-                setCurrentPage(1);
               }}
               placeholder="搜索任务名称/剧集..."
               className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-8 pr-7 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
@@ -1718,7 +1666,6 @@ export const DownloadsPage: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setSearchText('');
-                  setCurrentPage(1);
                 }}
                 className="absolute right-2 top-1.5 p-0.5 text-slate-400 hover:text-white rounded transition"
                 title="清空搜索"
@@ -2276,7 +2223,7 @@ export const DownloadsPage: React.FC = () => {
             completedTasks={mergeCompletedTasks}
             initialTitle={mergeInitialTitle}
             onClose={() => setShowMergeModal(false)}
-            onSuccess={() => fetchTasks()}
+            onSuccess={() => fetchTasksRef.current()}
           />
         </React.Suspense>
       )}
@@ -2287,7 +2234,7 @@ export const DownloadsPage: React.FC = () => {
           <SwitchSourceModal
             task={switchingTask}
             onClose={() => setSwitchingTask(null)}
-            onSuccess={() => fetchTasks()}
+            onSuccess={() => fetchTasksRef.current()}
           />
         </React.Suspense>
       )}
@@ -2381,7 +2328,7 @@ export const DownloadsPage: React.FC = () => {
             ) : (
               <div className="space-y-4">
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  确定删除所选任务吗？如果任务正在下载中，将中断任务并清理临时 TS 分片缓存。
+                  将中断所选任务，清理临时分片、断点文件，并删除确认前已下载完成的视频。
                 </p>
 
                 <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800/80">
@@ -2397,7 +2344,7 @@ export const DownloadsPage: React.FC = () => {
                     onClick={() => handleConfirmDelete(true)}
                     className="px-5 py-2 rounded-xl bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 text-white text-xs font-semibold shadow-lg shadow-rose-600/30 hover:shadow-rose-600/40 border border-rose-500/30 transition active:scale-95 cursor-pointer disabled:opacity-50"
                   >
-                    确认删除
+                    删除任务及文件
                   </button>
                 </div>
               </div>

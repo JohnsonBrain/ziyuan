@@ -269,23 +269,51 @@ func (s *DB) GetTaskByID(id string) (*model.DownloadTask, error) {
 	return s.getTaskByIDNoLock(id)
 }
 
-// GetActiveTaskByUserTitleEpisode finds an active (pending, downloading, merging) download task for the given user, title, and episode.
 func (s *DB) GetActiveTaskByUserTitleEpisode(userID, title, episode string) (*model.DownloadTask, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var id string
-	err := s.db.QueryRow(`
-		SELECT id FROM download_tasks 
-		WHERE user_id = ? AND title = ? AND episode = ? AND status IN ('pending', 'downloading', 'merging')
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, userID, title, episode).Scan(&id)
+	tasks, err := s.ActiveTasksByEpisode(userID, title, []string{episode})
 	if err != nil {
 		return nil, err
 	}
+	if tasks[episode] == nil {
+		return nil, sql.ErrNoRows
+	}
+	return tasks[episode], nil
+}
 
-	return s.getTaskByIDNoLock(id)
+// ActiveTasksByEpisode returns the latest active task for each requested name.
+// Only the placeholders are interpolated. Episode names are bound as parameters.
+func (s *DB) ActiveTasksByEpisode(userID, title string, episodes []string) (map[string]*model.DownloadTask, error) {
+	result := make(map[string]*model.DownloadTask)
+	if len(episodes) == 0 {
+		return result, nil
+	}
+	args := make([]any, 0, len(episodes)+2)
+	args = append(args, userID, title)
+	for _, ep := range episodes {
+		args = append(args, ep)
+	}
+	marks := strings.Repeat("?,", len(episodes)-1) + "?"
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	root := s.getSettingsNoLock().DownloadDir
+	rows, err := s.db.Query(`SELECT `+taskQueryCols+` FROM download_tasks
+		WHERE user_id = ? AND title = ? AND episode IN (`+marks+`)
+		AND status IN ('pending','downloading','merging')
+		ORDER BY created_at DESC, id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		task, err := scanTaskRow(rows, root)
+		if err != nil {
+			return nil, err
+		}
+		if result[task.Episode] == nil {
+			result[task.Episode] = task
+		}
+	}
+	return result, rows.Err()
 }
 
 func (s *DB) IsTaskFileOwnedByUser(relPath string, userID string) (bool, error) {

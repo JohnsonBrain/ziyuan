@@ -134,6 +134,73 @@ func TestGetActiveTaskDeduplication(t *testing.T) {
 	t.Log("Successfully verified GetActiveTaskByUserTitleEpisode behavior")
 }
 
+func TestActiveTasksByEpisode(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "episodes.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	var tasks []*model.DownloadTask
+	for i, row := range []struct {
+		user, title, ep string
+		status          model.TaskStatus
+	}{
+		{"u", "show", "01", model.StatusPending},
+		{"u", "show", "01", model.StatusDownloading},
+		{"u", "show", "01", model.StatusCompleted},
+		{"u", "show", "02", model.StatusFailed},
+		{"u", "show", "03", model.StatusPaused},
+		{"u", "show", "04", model.StatusPending},
+		{"u", "show", "番外'?", model.StatusMerging},
+		{"other", "show", "01", model.StatusPending},
+		{"u", "other", "01", model.StatusPending},
+	} {
+		tasks = append(tasks, &model.DownloadTask{ID: fmt.Sprint(i), UserID: row.user, Title: row.title, Episode: row.ep, Status: row.status, CreatedAt: now.Add(time.Duration(i) * time.Second)})
+	}
+	if err := db.BatchSaveTasks(tasks); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.ActiveTasksByEpisode("u", "show", []string{"01", "02", "03", "番外'?", "01"})
+	if err != nil || len(got) != 2 || got["01"] == nil || got["01"].ID != "1" || got["番外'?"] == nil || got["番外'?"].ID != "6" {
+		t.Fatalf("unexpected active episodes: %v, %v", got, err)
+	}
+}
+
+func BenchmarkActiveEpisodeLookup(b *testing.B) {
+	db, err := InitDB(filepath.Join(b.TempDir(), "lookup.db"), "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	var names []string
+	var tasks []*model.DownloadTask
+	for i := range 150 {
+		name := fmt.Sprintf("第%d集", i+1)
+		names = append(names, name)
+		tasks = append(tasks, &model.DownloadTask{ID: name, UserID: "u", Title: "show", Episode: name, Status: model.StatusPending})
+	}
+	if err := db.BatchSaveTasks(tasks); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("individual", func(b *testing.B) {
+		for b.Loop() {
+			for _, ep := range names {
+				if _, err := db.GetActiveTaskByUserTitleEpisode("u", "show", ep); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+	b.Run("batch", func(b *testing.B) {
+		for b.Loop() {
+			if result, err := db.ActiveTasksByEpisode("u", "show", names); err != nil || len(result) != len(names) {
+				b.Fatalf("lookup: %d, %v", len(result), err)
+			}
+		}
+	})
+}
+
 func TestComputeTaskRelativePath(t *testing.T) {
 	baseDir := filepath.Join("C:", "downloads")
 

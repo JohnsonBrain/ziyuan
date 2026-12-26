@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,10 +12,26 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// Omitting taskIds deliberately targets a group. An explicit null or empty
+// selection must never have the same effect.
+type batchTaskIDs []string
+
+func (ids *batchTaskIDs) UnmarshalJSON(data []byte) error {
+	var values []string
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	if len(values) == 0 {
+		return fmt.Errorf("taskIds must not be empty")
+	}
+	*ids = values
+	return nil
+}
+
 type BatchActionReq struct {
-	Action     string   `json:"action"`     // "pause" | "resume" | "retry" | "delete"
-	TaskIDs    []string `json:"taskIds"`    // optional: specific IDs to operate on
-	DeleteFile bool     `json:"deleteFile"` // for delete action: whether to remove physical file
+	Action     string       `json:"action"`     // "pause" | "resume" | "retry" | "delete"
+	TaskIDs    batchTaskIDs `json:"taskIds"`    // optional: specific IDs to operate on
+	DeleteFile bool         `json:"deleteFile"` // for delete action: whether to remove physical file
 }
 
 func (h *DownloadHandler) BatchAction(c *gin.Context) {
@@ -33,6 +50,11 @@ func (h *DownloadHandler) BatchAction(c *gin.Context) {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "action is required"})
+		return
+	}
+	statusFilter := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if action == "delete" && len(req.TaskIDs) == 0 && statusFilter == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "删除任务需指定任务编号或状态"})
 		return
 	}
 	if len(req.TaskIDs) > maxBatchActionTasks {
@@ -84,13 +106,7 @@ func (h *DownloadHandler) BatchAction(c *gin.Context) {
 					continue
 				}
 			case "delete":
-				statusFilter := strings.ToLower(strings.TrimSpace(c.Query("status")))
-				if statusFilter != "" {
-					if string(t.Status) != statusFilter {
-						continue
-					}
-				} else if t.Status == model.StatusDownloading || t.Status == model.StatusMerging {
-					// When deleting without IDs and without a specific status filter, protect active downloads
+				if string(t.Status) != statusFilter {
 					continue
 				}
 			}

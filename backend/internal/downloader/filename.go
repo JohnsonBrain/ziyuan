@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
+
 	"ziyuan-backend/internal/storage"
 )
 
@@ -36,36 +38,52 @@ func SanitizeFilename(s string) string {
 	}
 
 	// 3. Guard against Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
-	baseName := s
-	ext := ""
-	if idx := strings.LastIndex(s, "."); idx != -1 {
-		baseName = s[:idx]
-		ext = s[idx:]
-	}
-	upperBase := strings.ToUpper(baseName)
+	base, _, _ := strings.Cut(s, ".")
+	upperBase := strings.ToUpper(strings.TrimRight(base, " "))
 	switch upperBase {
 	case "CON", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		s = "_" + baseName + ext
+		s = "_" + s
 	}
 
-	// 4. Enforce reasonable max length limit (200 runes) to prevent MAX_PATH filesystem failures
-	runes := []rune(s)
-	if len(runes) > 200 {
-		if ext != "" {
-			extRunes := []rune(ext)
-			if len(extRunes) < 20 {
-				s = string(runes[:200-len(extRunes)]) + ext
-			} else {
-				s = string(runes[:200])
-			}
-		} else {
-			s = string(runes[:200])
+	// Keep the old character cap and also bound UTF-8 bytes on Linux volumes.
+	ext := filepath.Ext(s)
+	if utf8.RuneCountInString(ext) >= 20 {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(s, ext)
+	stem = namePrefix(stem, 255-len(ext), 200-utf8.RuneCountInString(ext))
+	s = strings.TrimRight(stem+ext, ". ")
+	if s == "" {
+		return "unnamed"
+	}
+	return s
+}
+
+func namePrefix(s string, maxBytes, maxRunes int) string {
+	for i, r := range s {
+		if i+utf8.RuneLen(r) > maxBytes || maxRunes == 0 {
+			return s[:i]
 		}
+		maxRunes--
 	}
+	return s
+}
 
-	return strings.TrimSpace(s)
+// Leave room for .webm.part even if a task switches source later. Keep the
+// episode at the end of a long name and allocate collision suffixes separately.
+func outputStem(base, suffix string) string {
+	const budget = 255 - len(".webm.part")
+	if len(base)+len(suffix) <= budget {
+		return base + suffix
+	}
+	tail := len(base) - 80
+	for !utf8.RuneStart(base[tail]) {
+		tail++
+	}
+	end := "…" + base[tail:] + suffix
+	return namePrefix(base, budget-len(end), budget) + end
 }
 
 // detectVideoExtension determines the output file extension based on the source media URL.
@@ -117,10 +135,11 @@ func allocateOutputPath(path string, reserved map[string]bool) string {
 	ext := filepath.Ext(name)
 	base := strings.TrimSuffix(name, ext)
 	for i := 0; ; i++ {
-		stem := base
+		suffix := ""
 		if i > 0 {
-			stem = fmt.Sprintf("%s (%d)", base, i)
+			suffix = fmt.Sprintf(" (%d)", i)
 		}
+		stem := outputStem(base, suffix)
 		key := strings.ToLower(stem)
 		if !reserved[key] {
 			reserved[key] = true

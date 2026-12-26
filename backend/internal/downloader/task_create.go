@@ -1,8 +1,6 @@
 package downloader
 
 import (
-	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -98,14 +96,21 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 	if err != nil {
 		return nil, err
 	}
+	names := make([]string, len(episodes))
+	for idx, ep := range episodes {
+		names[idx] = strings.TrimSpace(ep.Name)
+		if names[idx] == "" {
+			names[idx] = fmt.Sprintf("第%d集", idx+1)
+		}
+	}
+	active, err := m.db.ActiveTasksByEpisode(userID, title, names)
+	if err != nil {
+		return nil, err
+	}
 	seenBatchEpisodes := make(map[string]*model.DownloadTask)
 
 	for idx, ep := range episodes {
-		cleanEpName := strings.TrimSpace(ep.Name)
-		if cleanEpName == "" {
-			cleanEpName = fmt.Sprintf("第%d集", idx+1)
-		}
-
+		cleanEpName := names[idx]
 		// Deduplicate within the current batch: if the same episode was already added in this batch, reuse it
 		if existingInBatch, ok := seenBatchEpisodes[cleanEpName]; ok {
 			tasks = append(tasks, existingInBatch)
@@ -113,11 +118,7 @@ func (m *Manager) CreateTasksBatchWithBatchID(title, sourceName, userID, usernam
 		}
 
 		// Deduplicate: if an active task (pending, downloading, merging) already exists for this episode, reuse it
-		existing, err := m.db.GetActiveTaskByUserTitleEpisode(userID, title, cleanEpName)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if existing != nil {
+		if existing := active[cleanEpName]; existing != nil {
 			if batchID != "" && existing.AutoMergeBatchID != batchID {
 				existing.AutoMergeBatchID = batchID
 				reusedIDs = append(reusedIDs, existing.ID)

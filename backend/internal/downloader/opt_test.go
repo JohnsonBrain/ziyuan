@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"ziyuan-backend/internal/model"
 	"ziyuan-backend/internal/storage"
@@ -213,6 +214,25 @@ func TestSanitizeFilename(t *testing.T) {
 		}
 	}
 	t.Logf("Successfully verified SanitizeFilename across %d test cases", len(tests))
+}
+
+func TestPortableOutputNames(t *testing.T) {
+	title := SanitizeFilename(strings.Repeat("中文剧名", 60))
+	if len(title) > 255 {
+		t.Errorf("directory name uses %d bytes", len(title))
+	}
+	if got := SanitizeFilename("CON.final.mp4"); got != "_CON.final.mp4" {
+		t.Errorf("reserved filename %q", got)
+	}
+	reserved := make(map[string]bool)
+	name := title + " - 第01集.webm"
+	first := allocateOutputPath(name, reserved)
+	second := allocateOutputPath(name, reserved)
+	for i, path := range []string{first, second} {
+		if len(path+".part") > 255 || !utf8.ValidString(path) || !strings.HasSuffix(path, []string{"第01集.webm", "第01集 (1).webm"}[i]) {
+			t.Errorf("invalid output (%d bytes)", len(path))
+		}
+	}
 }
 
 func TestEnsureUniqueFilePath(t *testing.T) {

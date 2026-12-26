@@ -331,11 +331,14 @@ export const api = {
     taskIds?: string[],
     deleteFile = false
   ): Promise<{ action: string; affected: number }> {
+    if ((taskIds !== undefined || action === 'delete') && !taskIds?.length) {
+      throw new Error('请至少选择一个任务');
+    }
     return request<{ action: string; affected: number }>(`/download/tasks/batch-action`, {
       method: 'POST',
       body: JSON.stringify({
         action,
-        taskIds: taskIds && taskIds.length > 0 ? taskIds : undefined,
+        taskIds,
         deleteFile,
       }),
     }, '批量操作失败');
