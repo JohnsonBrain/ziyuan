@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -69,5 +70,45 @@ func TestRelativePathOwnershipIsCaseSensitive(t *testing.T) {
 	notOwned, err := db.IsTaskFileOwnedByUser("alice/Show/Show - EP01.mp4", "user-alice")
 	if err != nil || notOwned {
 		t.Fatalf("expected case-variant path not to be owned, got owned=%v err=%v", notOwned, err)
+	}
+}
+
+func BenchmarkAdminUsers(b *testing.B) {
+	db, err := InitDB(filepath.Join(b.TempDir(), "users.db"), "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.db.Exec(`WITH RECURSIVE sample(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sample WHERE n<999)
+        INSERT INTO users(id,username,password_hash,role,status,created_at,updated_at)
+        SELECT printf('id-%04d',n),printf('user-%04d',n),'','user',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM sample`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, paged := range []bool{false, true} {
+		name := "list1000"
+		if paged {
+			name = "page10"
+		}
+		b.Run(name, func(b *testing.B) {
+			var payload []byte
+			for b.Loop() {
+				var data any
+				var err error
+				if paged {
+					data, err = db.ListUsersPage(b.Context(), 1, 10, "all", "")
+				} else {
+					data, err = db.GetAllUsers()
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+				payload, err = json.Marshal(data)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(payload)), "bytes/response")
+		})
 	}
 }

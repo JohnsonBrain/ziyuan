@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ziyuan-backend/internal/downloader"
+	"ziyuan-backend/internal/model"
 	"ziyuan-backend/internal/storage"
 
 	"github.com/gin-gonic/gin"
@@ -243,48 +244,13 @@ func (h *AdminHandler) GetSystemHealth(c *gin.Context) {
 	items = append(items, ffmpegItem)
 
 	// 4. Source Health Diagnostic
-	sources, err := h.db.GetAllSources(false)
+	sources, err := h.db.GetSourceStats()
 	if err != nil {
 		internalError(c, "读取采集源状态", err)
 		return
 	}
-	totalSources := len(sources)
-	enabledSources := 0
-	aliveSources := 0
-	totalLatency := int64(0)
-	latencySamples := 0
-
-	for _, s := range sources {
-		if s.Enabled {
-			enabledSources++
-			if s.LatencyMs > 0 && s.LatencyMs < 4000 {
-				aliveSources++
-				totalLatency += int64(s.LatencyMs)
-				latencySamples++
-			}
-		}
-	}
-
-	avgLatency := int64(0)
-	if latencySamples > 0 {
-		avgLatency = totalLatency / int64(latencySamples)
-	}
-
-	sourceItem := DiagnosticItem{
-		Name:     "采集源聚合矩阵",
-		Category: "sources",
-		Status:   DiagPass,
-		Summary:  fmt.Sprintf("总计 %d 个源，已启用 %d 个，探活可用 %d 个 (平均延迟 %d ms)", totalSources, enabledSources, aliveSources, avgLatency),
-		Details:  fmt.Sprintf("全网 CMS 采集站总计 %d 个，当前已启用 %d 个。经探活验证响应正常站点 %d 个，平均延时 %d ms。", totalSources, enabledSources, aliveSources, avgLatency),
-	}
-
-	if enabledSources == 0 {
-		sourceItem.Status = DiagWarn
-		sourceItem.Suggestion = "当前未启用任何采集源，搜索与播放功能将无法获取在线资源，请前往采集源管理启用"
-		totalDeduction += 15
-	} else if aliveSources == 0 && enabledSources > 0 && latencySamples == 0 {
-		sourceItem.Summary = fmt.Sprintf("总计 %d 个源，已启用 %d 个 (尚未批量测速)", totalSources, enabledSources)
-	}
+	sourceItem, deduction := diagnoseSources(sources)
+	totalDeduction += deduction
 	items = append(items, sourceItem)
 
 	// 5. Runtime & Concurrency Diagnostic
@@ -317,15 +283,7 @@ func (h *AdminHandler) GetSystemHealth(c *gin.Context) {
 		overallScore = 100
 	}
 
-	overallStatus := "healthy"
-	summaryText := "系统全维指标表现优异，各核心组件均处于健康运转状态。"
-	if overallScore < 70 {
-		overallStatus = "critical"
-		summaryText = "检测到严重系统瓶颈或环境缺失，可能影响影片下载、转码或核心存储，请根据下方建议排查。"
-	} else if overallScore < 85 {
-		overallStatus = "warning"
-		summaryText = "系统核心功能正常运转，但存在若干可优化项，建议查看对应诊断详情。"
-	}
+	overallStatus, summaryText := diagnosticSummary(items, overallScore)
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    200,
@@ -338,4 +296,47 @@ func (h *AdminHandler) GetSystemHealth(c *gin.Context) {
 			Summary:       summaryText,
 		},
 	})
+}
+
+func diagnoseSources(s model.SourceStats) (DiagnosticItem, int) {
+	item := DiagnosticItem{
+		Name: "采集源可用性", Category: "sources", Status: DiagPass,
+		Summary: fmt.Sprintf("已启用 %d 个，上次测速在线 %d 个，离线 %d 个，未测速 %d 个", s.EnabledSources, s.OnlineSources, s.CheckedSources-s.OnlineSources, s.EnabledSources-s.CheckedSources),
+		Details: fmt.Sprintf("共收录 %d 个采集源，仅统计已启用站点最近一次测速结果。", s.TotalSources),
+	}
+	switch {
+	case s.EnabledSources == 0:
+		item.Status = DiagWarn
+		item.Suggestion = "请前往采集源管理启用站点"
+		return item, 15
+	case s.OnlineSources > 0:
+		item.Details += fmt.Sprintf("在线站点平均延迟 %d ms。", s.AverageLatencyMs)
+		return item, 0
+	case s.CheckedSources == s.EnabledSources:
+		item.Status = DiagFail
+		item.Suggestion = "所有已启用的采集源上次测速均失败，请检查网络并重新测速"
+		return item, 15
+	default:
+		item.Status = DiagWarn
+		item.Suggestion = "尚未确认可用的采集源，请在采集源管理中完成测速"
+		return item, 0
+	}
+}
+
+func diagnosticSummary(items []DiagnosticItem, score int) (string, string) {
+	// A single failed subsystem must not be masked by a high aggregate score.
+	warning := score < 85
+	for _, item := range items {
+		if item.Status == DiagFail {
+			return "critical", "有检查项未通过，请根据下方异常提示排查。"
+		}
+		warning = warning || item.Status == DiagWarn
+	}
+	if score < 70 {
+		return "critical", "多项指标需要关注，请根据下方建议排查。"
+	}
+	if warning {
+		return "warning", "有检查项需要关注，请查看下方建议。"
+	}
+	return "healthy", "本次体检所有检查项均已通过。"
 }

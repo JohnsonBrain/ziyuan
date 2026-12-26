@@ -1,10 +1,5 @@
-import {
-  getErrorMessage } from '../utils/error';
-import React,
-  { useEffect,
-  useState,
-  useMemo,
-  useCallback } from 'react';
+import { getErrorMessage } from '../utils/error';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ShieldAlert,
   Users,
@@ -35,13 +30,12 @@ import {
   Database,
   Zap,
 } from 'lucide-react';
-import { User, AdminStats, UserRole, SystemHealthReport } from '../types';
+import { User, UserRole } from '../types';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { ConfirmModal } from '../components/ConfirmModal';
-import { countUsersByRole, filterUsers } from '../utils/userList';
-import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
+import { pageCount } from '../utils/pagination';
 
 const SourcesPage = React.lazy(() => import('./SourcesPage').then((m) => ({ default: m.SourcesPage })));
 const SettingsPage = React.lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
@@ -53,21 +47,84 @@ const AdminTabLoading: React.FC = () => (
   </div>
 );
 
+// Each panel owns its request. A slow diagnostic never blocks the other panels.
+function useAdminRequest<T>(enabled: boolean, load: (signal: AbortSignal) => Promise<T>) {
+  const [revision, setRevision] = useState(0);
+  const [data, setData] = useState<T | null>(null);
+  const [failure, setFailure] = useState('');
+  const [loading, setLoading] = useState(enabled);
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setFailure('');
+    load(signal).then(result => {
+      if (!signal.aborted) setData(result);
+    }).catch(err => {
+      if (signal.aborted) return;
+      setData(null);
+      setFailure(getErrorMessage(err) || '加载失败');
+    }).finally(() => {
+      if (!signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [enabled, load, revision]);
+  return { data, failure, loading: enabled && loading, refresh: () => setRevision(r => r + 1) };
+}
+
+const userPageSize = 10;
+
 export const AdminPage: React.FC = () => {
   const { user: currentUser, isAdmin } = useAuth();
   const { success, error, info } = useToast();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'sources' | 'settings' | 'users'>('overview');
-  const [stats, setStats] = useState<AdminStats | null>(null);
-  const [users, setUsers] = useState<User[]>([]);
-  const [healthReport, setHealthReport] = useState<SystemHealthReport | null>(null);
-  const [healthLoading, setHealthLoading] = useState(false);
-  const [, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const overview = useAdminRequest(isAdmin, api.getAdminStats);
+  const stats = overview.data;
+  const health = useAdminRequest(isAdmin && activeTab === 'overview', api.getSystemHealth);
+  const { data: healthReport, loading: healthLoading } = health;
 
-  // Users Filter & Search
+  const healthLabel = healthLoading ? '体检中' : !healthReport ? '未知'
+    : { healthy: '健康', warning: '需关注', critical: '异常' }[healthReport.overallStatus];
+  const healthColor = healthLoading || !healthReport ? 'text-slate-400'
+    : { healthy: 'text-emerald-400', warning: 'text-amber-400', critical: 'text-rose-400' }[healthReport.overallStatus];
+
   const [userSearchText, setUserSearchText] = useState('');
-  const [roleFilter, setRoleFilter] = useState<'all' | 'admin' | 'user'>('all');
+  const [query, setQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
+  const [userPage, setUserPage] = useState(1);
+  const typing = userSearchText.trim() !== query;
+  useEffect(() => {
+    if (!typing) return;
+    const timer = window.setTimeout(() => {
+      setQuery(userSearchText.trim());
+      setUserPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [userSearchText, typing]);
+
+  const loadUsers = useCallback((signal: AbortSignal) =>
+    api.getAdminUsers(userPage, userPageSize, roleFilter, query, signal), [userPage, roleFilter, query]);
+  const list = useAdminRequest(isAdmin && activeTab === 'users' && !typing, loadUsers);
+  const usersLoading = typing || list.loading;
+  const userCounts = list.data?.counts;
+  const totalUsers = list.data?.total ?? 0;
+  const totalUserPages = pageCount(totalUsers, userPageSize);
+  const currentSafeUserPage = list.data?.page ?? 1;
+  const pagedUsers = list.data?.users ?? [];
+  const refreshing = overview.loading || list.loading || healthLoading;
+
+  const refreshUsers = () => {
+    list.refresh();
+    overview.refresh();
+  };
+
+  const handleRefresh = () => {
+    overview.refresh();
+    if (activeTab === 'users') list.refresh();
+    if (activeTab === 'overview') health.refresh();
+  };
 
   // Modals state
   const [showAddUserModal, setShowAddUserModal] = useState(false);
@@ -84,44 +141,6 @@ export const AdminPage: React.FC = () => {
   // Delete User Confirm Modal
   const [deleteTargetUser, setDeleteTargetUser] = useState<User | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
-
-  const fetchAdminData = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      const [sData, uData, hData] = await Promise.all([
-        api.getAdminStats(),
-        api.getAdminUsers(),
-        api.getSystemHealth().catch(() => null),
-      ]);
-      setStats(sData);
-      setUsers(uData);
-      if (hData) {
-        setHealthReport(hData);
-      }
-    } catch (err) {
-      error(`加载管理数据失败: ${getErrorMessage(err) || err}`);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [isAdmin, error]);
-
-  const handleRunDiagnostic = async () => {
-    setHealthLoading(true);
-    try {
-      const report = await api.getSystemHealth();
-      setHealthReport(report);
-      success('系统全维健康体检已完成');
-    } catch (err) {
-      error(`体检诊断失败: ${getErrorMessage(err) || err}`);
-    } finally {
-      setHealthLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchAdminData();
-  }, [fetchAdminData]);
 
   useEffect(() => {
     if (!showAddUserModal) return;
@@ -147,19 +166,12 @@ export const AdminPage: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [resetTargetUser]);
 
-  const handleRefresh = () => {
-    setRefreshing(true);
-    fetchAdminData();
-  };
-
   // Toggle user active status
   const handleToggleUserStatus = async (targetUser: User) => {
     const nextStatus = targetUser.status === 1 ? 0 : 1;
     try {
       await api.updateAdminUserStatus(targetUser.id, nextStatus);
-      setUsers((prev) =>
-        prev.map((u) => (u.id === targetUser.id ? { ...u, status: nextStatus } : u))
-      );
+      refreshUsers();
       if (nextStatus === 1) {
         success(`已解禁用户「${targetUser.username}」`);
       } else {
@@ -175,9 +187,7 @@ export const AdminPage: React.FC = () => {
     const nextRole: UserRole = targetUser.role === 'admin' ? 'user' : 'admin';
     try {
       await api.updateAdminUserRole(targetUser.id, nextRole);
-      setUsers((prev) =>
-        prev.map((u) => (u.id === targetUser.id ? { ...u, role: nextRole } : u))
-      );
+      refreshUsers();
       success(`已将用户「${targetUser.username}」角色更改为 ${nextRole === 'admin' ? '系统管理员' : '普通用户'}`);
     } catch (err) {
       error(getErrorMessage(err) || '更改权限失败');
@@ -194,7 +204,7 @@ export const AdminPage: React.FC = () => {
     setDeleteLoading(true);
     try {
       await api.deleteAdminUser(deleteTargetUser.id);
-      setUsers((prev) => prev.filter((u) => u.id !== deleteTargetUser.id));
+      refreshUsers();
       success(`已删除用户「${deleteTargetUser.username}」`);
       setDeleteTargetUser(null);
     } catch (err) {
@@ -212,7 +222,7 @@ export const AdminPage: React.FC = () => {
     setAddLoading(true);
     try {
       const created = await api.createAdminUser(newUsername.trim(), newPassword, newRole);
-      setUsers((prev) => [...prev, created]);
+      refreshUsers();
       success(`成功创建用户「${created.username}」！`);
       setShowAddUserModal(false);
       setNewUsername('');
@@ -242,36 +252,6 @@ export const AdminPage: React.FC = () => {
       setResetLoading(false);
     }
   };
-
-  // Filtered users
-  const userCounts = useMemo(() => countUsersByRole(users), [users]);
-
-  const filteredUsers = useMemo(
-    () => filterUsers(users, roleFilter, userSearchText),
-    [users, roleFilter, userSearchText]
-  );
-
-  // Client-side user pagination
-  const [userPage, setUserPage] = useState(1);
-  const userPageSize = 10;
-
-  useEffect(() => {
-    setUserPage(1);
-  }, [userSearchText, roleFilter]);
-
-  const totalUserPages = pageCount(filteredUsers.length, userPageSize);
-
-  useEffect(() => {
-    if (userPage > totalUserPages) {
-      setUserPage(totalUserPages);
-    }
-  }, [userPage, totalUserPages]);
-
-  const currentSafeUserPage = clampPage(userPage, totalUserPages);
-  const pagedUsers = useMemo(
-    () => paginateSlice(filteredUsers, currentSafeUserPage, userPageSize),
-    [filteredUsers, currentSafeUserPage, userPageSize]
-  );
 
   // Format bytes helper
   const formatBytes = (bytes: number) => {
@@ -341,7 +321,7 @@ export const AdminPage: React.FC = () => {
       {/* Tabs */}
       <div className="flex items-center space-x-2 border-b border-slate-800/80 pb-2 text-xs">
         <button
-          onClick={() => setActiveTab('overview')}
+          onClick={() => { if (activeTab !== 'overview') overview.refresh(); setActiveTab('overview'); }}
           className={`flex items-center space-x-1.5 px-4 py-2 rounded-xl font-medium transition ${
             activeTab === 'overview'
               ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
@@ -392,7 +372,7 @@ export const AdminPage: React.FC = () => {
           <Users className="h-4 w-4" />
           <span>用户权限管理</span>
           <span className="px-1.5 py-0.2 rounded-full bg-slate-950 text-[10px] text-slate-300 border border-slate-800">
-            {users.length}
+            {stats?.totalUsers ?? '—'}
           </span>
         </button>
       </div>
@@ -400,6 +380,11 @@ export const AdminPage: React.FC = () => {
       {/* Tab 1: Overview */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {overview.failure && (
+            <div role="alert" className="text-sm text-amber-300">
+              统计数据加载失败，{overview.failure} <button onClick={overview.refresh} className="underline">重试</button>
+            </div>
+          )}
           {/* Top Metric Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
             <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-1">
@@ -408,16 +393,16 @@ export const AdminPage: React.FC = () => {
                 <Users className="h-4 w-4 text-indigo-400" />
               </div>
               <div className="text-2xl font-bold text-white">{stats?.totalUsers ?? '-'}</div>
-              <div className="text-[11px] text-emerald-400">活跃启用: {stats?.activeUsers ?? 0} 人</div>
+              <div className="text-[11px] text-emerald-400">已启用 {stats?.activeUsers ?? '—'} 人</div>
             </div>
 
             <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-1">
               <div className="flex items-center justify-between text-slate-400 text-xs">
-                <span>采集站在线数</span>
+                <span>上次测速在线</span>
                 <Server className="h-4 w-4 text-emerald-400" />
               </div>
-              <div className="text-2xl font-bold text-white">{stats?.enabledSources ?? '-'}</div>
-              <div className="text-[11px] text-slate-400">收录总量: {stats?.totalSources ?? 0} 个</div>
+              <div className="text-2xl font-bold text-white">{stats?.checkedSources ? stats.onlineSources : '—'}</div>
+              <div className="text-[11px] text-slate-400">已测 {stats?.checkedSources ?? '—'} / 已启用 {stats?.enabledSources ?? '—'} 个</div>
             </div>
 
             <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-1">
@@ -426,7 +411,7 @@ export const AdminPage: React.FC = () => {
                 <Download className="h-4 w-4 text-amber-400" />
               </div>
               <div className="text-2xl font-bold text-white">{stats?.activeTasks ?? '-'}</div>
-              <div className="text-[11px] text-indigo-400">已完成: {stats?.completedTasks ?? 0} 部</div>
+              <div className="text-[11px] text-indigo-400">已完成 {stats?.completedTasks ?? '—'} 部</div>
             </div>
 
             <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-1">
@@ -435,7 +420,7 @@ export const AdminPage: React.FC = () => {
                 <HardDrive className="h-4 w-4 text-purple-400" />
               </div>
               <div className="text-2xl font-bold text-white">
-                {formatBytes(stats?.totalStorageBytes ?? 0)}
+                {stats ? formatBytes(stats.totalStorageBytes) : '—'}
               </div>
               <div className="text-[11px] text-slate-400">已归档剧集文件</div>
             </div>
@@ -446,9 +431,9 @@ export const AdminPage: React.FC = () => {
                 <Cpu className="h-4 w-4 text-cyan-400" />
               </div>
               <div className="text-2xl font-bold text-white">
-                {(stats?.memoryAllocMb ?? 0).toFixed(1)} MB
+                {stats ? stats.memoryAllocMb.toFixed(1) + ' MB' : '—'}
               </div>
-              <div className="text-[11px] text-slate-400">协程数: {stats?.goroutines ?? 0}</div>
+              <div className="text-[11px] text-slate-400">协程数 {stats?.goroutines ?? '—'}</div>
             </div>
 
             <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-1">
@@ -457,9 +442,9 @@ export const AdminPage: React.FC = () => {
                 <Clock className="h-4 w-4 text-rose-400" />
               </div>
               <div className="text-lg font-bold text-white truncate">
-                {formatUptime(stats?.uptimeSeconds ?? 0)}
+                {stats ? formatUptime(stats.uptimeSeconds) : '—'}
               </div>
-              <div className="text-[11px] text-emerald-400">服务状态: 健康</div>
+              <div className={'text-[11px] ' + healthColor}>服务状态 · {healthLabel}</div>
             </div>
           </div>
 
@@ -473,7 +458,7 @@ export const AdminPage: React.FC = () => {
                 <div>
                   <div className="flex items-center space-x-2">
                     <h3 className="text-sm font-bold text-white tracking-wide">
-                      系统全维健康体检与深度诊断
+                      系统健康体检
                     </h3>
                     {healthReport && (
                       <span
@@ -486,15 +471,15 @@ export const AdminPage: React.FC = () => {
                         }`}
                       >
                         {healthReport.overallStatus === 'healthy'
-                          ? '体检优秀 · 系统健康'
+                          ? '体检通过'
                           : healthReport.overallStatus === 'warning'
-                          ? '良好 · 存在优化建议'
-                          : '告警 · 核心环境缺失'}
+                          ? '有检查项需要关注'
+                          : '体检告警'}
                       </span>
                     )}
                   </div>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    SQLite WAL、磁盘安全写入、FFmpeg 封装环境、采集源可用度及 Go 协程全自动探针
+                    检查数据库、磁盘写入、FFmpeg 和 Go 运行状态，汇总采集源最近一次测速结果
                   </p>
                 </div>
               </div>
@@ -507,10 +492,10 @@ export const AdminPage: React.FC = () => {
                 )}
                 <button
                   type="button"
-                  onClick={handleRunDiagnostic}
+                  onClick={health.refresh}
                   disabled={healthLoading}
                   className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 hover:text-white border border-indigo-500/30 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
-                  title="立即触发全系统探针并重新评分"
+                  title="重新检查系统状态"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${healthLoading ? 'animate-spin' : ''}`} />
                   <span>{healthLoading ? '正在体检诊断...' : '重新体检'}</span>
@@ -518,7 +503,11 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
 
-            {healthReport ? (
+            {health.failure ? (
+              <div role="alert" className="py-6 text-center text-sm text-amber-300">
+                体检报告加载失败，{health.failure}。请点击“重新体检”重试。
+              </div>
+            ) : healthReport ? (
               <div className="space-y-4">
                 {/* Score & Summary Banner */}
                 <div
@@ -556,9 +545,9 @@ export const AdminPage: React.FC = () => {
                   </div>
 
                   <div className="text-right shrink-0 hidden sm:block">
-                    <div className="text-[11px] text-slate-500">探针覆盖度</div>
+                    <div className="text-[11px] text-slate-500">本次检查</div>
                     <div className="text-xs font-mono font-bold text-slate-300">
-                      5 大核心子系统 100% 覆盖
+                      {healthReport.items.length} 项
                     </div>
                   </div>
                 </div>
@@ -650,7 +639,7 @@ export const AdminPage: React.FC = () => {
             ) : (
               <div className="py-6 text-center text-xs text-slate-500 space-y-2">
                 <Loader2 className="h-5 w-5 animate-spin mx-auto text-indigo-400" />
-                <p>正在拉取全维系统健康诊断报告...</p>
+                <p>正在加载体检报告…</p>
               </div>
             )}
           </div>
@@ -765,12 +754,12 @@ export const AdminPage: React.FC = () => {
               <div className="flex items-center space-x-1 text-xs">
                 {(['all', 'admin', 'user'] as const).map((r) => {
                   const label = r === 'all' ? '全部角色' : r === 'admin' ? '仅管理员' : '普通用户';
-                  const count = userCounts[r];
+                  const count = userCounts?.[r] ?? '—';
                   const isActive = roleFilter === r;
                   return (
                     <button
                       key={r}
-                      onClick={() => setRoleFilter(r)}
+                      onClick={() => { setRoleFilter(r); setUserPage(1); }}
                       className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl font-medium transition ${
                         isActive
                           ? 'bg-indigo-600 text-white'
@@ -792,9 +781,9 @@ export const AdminPage: React.FC = () => {
                 })}
               </div>
 
-              {(userSearchText.trim() || roleFilter !== 'all') && (
+              {!usersLoading && !list.failure && (userSearchText.trim() || roleFilter !== 'all') && (
                 <span className="text-[11px] text-slate-400 self-center hidden lg:inline">
-                  共找到 <strong className="text-indigo-400 font-mono">{filteredUsers.length}</strong> 位用户（总计 {users.length} 位）
+                  共找到 <strong className="text-indigo-400 font-mono">{totalUsers}</strong> 位用户（总计 {userCounts?.all ?? '—'} 位）
                 </span>
               )}
             </div>
@@ -822,10 +811,12 @@ export const AdminPage: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {filteredUsers.length === 0 ? (
+                  {usersLoading || list.failure || totalUsers === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-12 text-center text-slate-500">
-                        未找到符合条件的用户
+                        {usersLoading ? '正在加载用户列表…' : list.failure ? (
+                          <span role="alert">用户列表加载失败，{list.failure} <button onClick={list.refresh} className="text-indigo-300 underline">重试</button></span>
+                        ) : '未找到符合条件的用户'}
                       </td>
                     </tr>
                   ) : (
@@ -947,20 +938,20 @@ export const AdminPage: React.FC = () => {
             </div>
 
             {/* Table pagination & count footer */}
-            {filteredUsers.length > 0 && (
+            {!usersLoading && totalUsers > 0 && (
               <div className="flex flex-col sm:flex-row items-center justify-between px-5 py-3 border-t border-slate-800/80 bg-slate-950/40 text-xs text-slate-400 gap-2">
                 <div>
                   显示第 <strong className="text-white font-mono">{(currentSafeUserPage - 1) * userPageSize + 1}</strong> 到{' '}
                   <strong className="text-white font-mono">
-                    {Math.min(currentSafeUserPage * userPageSize, filteredUsers.length)}
-                  </strong> 位用户，共 <strong className="text-white font-mono">{filteredUsers.length}</strong> 位
+                    {Math.min(currentSafeUserPage * userPageSize, totalUsers)}
+                  </strong> 位用户，共 <strong className="text-white font-mono">{totalUsers}</strong> 位
                 </div>
 
                 {totalUserPages > 1 && (
                   <div className="flex items-center space-x-1.5">
                     <button
                       disabled={currentSafeUserPage <= 1}
-                      onClick={() => setUserPage((p) => Math.max(1, Math.min(p, totalUserPages) - 1))}
+                      onClick={() => setUserPage(currentSafeUserPage - 1)}
                       className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg border text-xs transition ${
                         currentSafeUserPage <= 1
                           ? 'border-slate-800 text-slate-600 cursor-not-allowed'
@@ -977,7 +968,7 @@ export const AdminPage: React.FC = () => {
 
                     <button
                       disabled={currentSafeUserPage >= totalUserPages}
-                      onClick={() => setUserPage((p) => Math.min(totalUserPages, Math.max(1, p) + 1))}
+                      onClick={() => setUserPage(currentSafeUserPage + 1)}
                       className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg border text-xs transition ${
                         currentSafeUserPage >= totalUserPages
                           ? 'border-slate-800 text-slate-600 cursor-not-allowed'

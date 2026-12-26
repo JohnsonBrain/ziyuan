@@ -86,3 +86,27 @@ func BenchmarkSearchSourceLookup(b *testing.B) {
 		}
 	})
 }
+
+func TestSourceStatsOnlyCountEnabledCheckedSources(t *testing.T) {
+	db := searchDB(t)
+	for id, ms := range map[string]int64{"disabled": 12, "slow": 4500, "fast": 100, "down": -1, "untested": 200} {
+		src := model.Source{ID: id, Enabled: id != "disabled", API: "https://example.org/" + id, LatencyMs: ms}
+		if err := db.AddSource(src); err != nil {
+			t.Fatal(err)
+		}
+		if id != "untested" {
+			if err := db.UpdateSourceLatency(src, time.Now(), ms, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	want := model.SourceStats{TotalSources: 5, EnabledSources: 4, CheckedSources: 3, OnlineSources: 2, AverageLatencyMs: 2300}
+	got, err := db.GetSourceStats()
+	if err != nil || got != want {
+		t.Fatalf("health: %+v, %v", got, err)
+	}
+	stats, err := db.GetAdminStats()
+	if err != nil || stats.SourceStats != want {
+		t.Fatalf("overview: %+v, %v", stats, err)
+	}
+}

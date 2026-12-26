@@ -186,7 +186,7 @@ export const AppContent: React.FC = () => {
           )}
           {isAdmin && visitedTabs.has('admin') && (
             <div style={{ display: activeTab === 'admin' ? 'block' : 'none' }}>
-              <AdminPage />
+              <AdminPage key={user?.id} />
             </div>
           )}
         </Suspense>

@@ -310,3 +310,18 @@ func (s *DB) BatchDisableOfflineSources() (int64, error) {
 	}
 	return affected, err
 }
+
+// An imported latency without a local check does not establish availability.
+const sourceStatsQuery = `SELECT COUNT(*), COUNT(*) FILTER (WHERE enabled = 1),
+    COUNT(*) FILTER (WHERE enabled = 1 AND last_check_at IS NOT NULL),
+    COUNT(*) FILTER (WHERE enabled = 1 AND last_check_at IS NOT NULL AND latency_ms > 0),
+    CAST(COALESCE(AVG(latency_ms) FILTER (WHERE enabled = 1 AND last_check_at IS NOT NULL AND latency_ms > 0), 0) AS INTEGER)
+    FROM sources`
+
+func (s *DB) GetSourceStats() (model.SourceStats, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var stats model.SourceStats
+	err := s.db.QueryRow(sourceStatsQuery).Scan(&stats.TotalSources, &stats.EnabledSources, &stats.CheckedSources, &stats.OnlineSources, &stats.AverageLatencyMs)
+	return stats, err
+}

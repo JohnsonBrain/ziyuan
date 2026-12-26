@@ -1,7 +1,10 @@
 package api
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"ziyuan-backend/internal/auth"
@@ -11,18 +14,28 @@ import (
 	"github.com/google/uuid"
 )
 
-// GetUsers returns list of all registered users
+// GetUsers preserves the original array response for clients without pagination.
 func (h *AdminHandler) GetUsers(c *gin.Context) {
-	users, err := h.db.GetAllUsers()
+	params := c.Request.URL.Query()
+	var data any
+	var err error
+	if params.Has("page") || params.Has("pageSize") || params.Has("role") || params.Has("q") {
+		page, pageErr := strconv.Atoi(c.DefaultQuery("page", "1"))
+		size, sizeErr := strconv.Atoi(c.DefaultQuery("pageSize", "10"))
+		role := c.DefaultQuery("role", "all")
+		if pageErr != nil || page < 1 || sizeErr != nil || size < 1 || size > 100 || (role != "all" && role != "admin" && role != "user") {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "页码须为正整数，每页 1 至 100 人，角色须为 all、admin 或 user"})
+			return
+		}
+		data, err = h.db.ListUsersPage(c.Request.Context(), page, size, role, c.Query("q"))
+	} else {
+		data, err = h.db.GetAllUsers()
+	}
 	if err != nil {
 		internalError(c, "获取用户列表", err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"code":    200,
-		"message": "success",
-		"data":    users,
-	})
+	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "success", "data": data})
 }
 
 type AdminCreateUserReq struct {
@@ -51,7 +64,12 @@ func (h *AdminHandler) CreateUser(c *gin.Context) {
 		return
 	}
 
-	if existing, _ := h.db.GetUserByUsername(req.Username); existing != nil {
+	existing, err := h.db.GetUserByUsername(req.Username)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		internalError(c, "查询用户名", err)
+		return
+	}
+	if existing != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "该用户名已存在"})
 		return
 	}
@@ -88,7 +106,7 @@ func (h *AdminHandler) CreateUser(c *gin.Context) {
 }
 
 type UpdateStatusReq struct {
-	Status int `json:"status"` // 1: enabled, 0: disabled
+	Status *int `json:"status"` // 1: enabled, 0: disabled
 }
 
 // requireTargetUser resolves the :id route parameter to an existing account. Without
@@ -96,7 +114,11 @@ type UpdateStatusReq struct {
 // admin UI claimed "已更新/已删除" while nothing changed.
 func (h *AdminHandler) requireTargetUser(c *gin.Context, targetID string) *model.User {
 	user, err := h.db.GetUserByID(targetID)
-	if err != nil || user == nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		internalError(c, "查询用户", err)
+		return nil
+	}
+	if user == nil {
 		c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "用户不存在"})
 		return nil
 	}
@@ -116,16 +138,12 @@ func (h *AdminHandler) UpdateUserStatus(c *gin.Context) {
 	}
 
 	var req UpdateStatusReq
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "无效的状态参数"})
+	if err := c.ShouldBindJSON(&req); err != nil || req.Status == nil || (*req.Status != 0 && *req.Status != 1) {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "账号状态必须为 0 或 1"})
 		return
 	}
 
-	newStatus := 0
-	if req.Status == 1 {
-		newStatus = 1
-	}
-
+	newStatus := *req.Status
 	if err := h.db.UpdateUserStatus(targetID, newStatus); err != nil {
 		internalError(c, "更新用户状态", err)
 		return

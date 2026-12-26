@@ -163,11 +163,22 @@ export interface AuthResponse {
   user: User;
 }
 
+export interface AdminUserPage {
+  users: User[];
+  page: number;
+  pageSize: number;
+  total: number;
+  counts: Record<'all' | UserRole, number>;
+}
+
 export interface AdminStats {
   totalUsers: number;
   activeUsers: number;
   totalSources: number;
   enabledSources: number;
+  checkedSources: number;
+  onlineSources: number;
+  averageLatencyMs: number;
   totalTasks: number;
   activeTasks: number;
   completedTasks: number;

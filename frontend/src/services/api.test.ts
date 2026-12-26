@@ -37,6 +37,19 @@ describe('API session responses', () => {
     vi.restoreAllMocks();
   });
 
+  it('requests paged users and handles servers that still return all rows', async () => {
+    const { api } = await import('./api');
+    const rows = [{ username: 'alice', role: 'admin' }, { username: 'test_A', role: 'user' }, { username: 'test_B', role: 'user' }];
+    const signal = new AbortController().signal;
+    fetchMock.mockResolvedValueOnce(Response.json({ code: 200, data: rows }));
+    const result = await api.getAdminUsers(2, 1, 'user', ' TEST_ ', signal);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/admin/users?page=2&pageSize=1&role=user&q=TEST_');
+    expect(fetchMock.mock.calls[0][1].signal).toBe(signal);
+    expect(result).toEqual({ users: [rows[2]], page: 2, pageSize: 1, total: 2, counts: { all: 3, admin: 1, user: 2 } });
+    fetchMock.mockResolvedValueOnce(Response.json({ code: 200, data: result }));
+    expect(await api.getAdminUsers(2, 1, 'user', 'TEST_')).toEqual(result);
+  });
+
   it('never turns an empty selection into a bulk action', async () => {
     const { api } = await import('./api');
     await expect(api.batchActionTasks('delete', [])).rejects.toThrow('选择');

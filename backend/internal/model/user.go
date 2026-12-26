@@ -30,12 +30,20 @@ type JWTClaims struct {
 	Ver      int      `json:"ver,omitempty"`
 }
 
+// SourceStats reflects the last recorded checks of currently enabled sources.
+type SourceStats struct {
+	TotalSources     int   `json:"totalSources"`
+	EnabledSources   int   `json:"enabledSources"`
+	CheckedSources   int   `json:"checkedSources"`
+	OnlineSources    int   `json:"onlineSources"`
+	AverageLatencyMs int64 `json:"averageLatencyMs"`
+}
+
 // AdminStats provides dashboard metrics for the management console
 type AdminStats struct {
-	TotalUsers        int     `json:"totalUsers"`
-	ActiveUsers       int     `json:"activeUsers"`
-	TotalSources      int     `json:"totalSources"`
-	EnabledSources    int     `json:"enabledSources"`
+	TotalUsers  int `json:"totalUsers"`
+	ActiveUsers int `json:"activeUsers"`
+	SourceStats
 	TotalTasks        int     `json:"totalTasks"`
 	ActiveTasks       int     `json:"activeTasks"`
 	CompletedTasks    int     `json:"completedTasks"`

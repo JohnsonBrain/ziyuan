@@ -1,7 +1,10 @@
 package storage
 
 import (
+	"context"
+	"database/sql"
 	"runtime"
+	"strings"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -110,30 +113,89 @@ func (s *DB) GetUserByUsername(username string) (*model.User, error) {
 	return &u, nil
 }
 
-func (s *DB) GetAllUsers() ([]*model.User, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+// Admin listings never need password hashes or token versions.
+const userListQuery = "SELECT id, username, role, status, created_at, updated_at FROM users"
+const userListOrder = " ORDER BY created_at, id"
 
-	rows, err := s.db.Query(`
-		SELECT id, username, password_hash, role, status, token_version, created_at, updated_at 
-		FROM users ORDER BY created_at ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
+func readUserList(rows *sql.Rows) ([]*model.User, error) {
 	defer rows.Close()
-
-	var users []*model.User
+	users := make([]*model.User, 0)
 	for rows.Next() {
 		var u model.User
-		var role string
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &role, &u.Status, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Status, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
-		u.Role = model.UserRole(role)
 		users = append(users, &u)
 	}
 	return users, rows.Err()
+}
+
+func (s *DB) GetAllUsers() ([]*model.User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query(userListQuery + userListOrder)
+	if err != nil {
+		return nil, err
+	}
+	return readUserList(rows)
+}
+
+type UserPage struct {
+	Users    []*model.User  `json:"users"`
+	Page     int            `json:"page"`
+	PageSize int            `json:"pageSize"`
+	Total    int            `json:"total"`
+	Counts   map[string]int `json:"counts"`
+}
+
+// ListUsersPage reads the role badges, filtered total and page from one snapshot.
+func (s *DB) ListUsersPage(ctx context.Context, page, size int, role, query string) (*UserPage, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var conditions []string
+	var args []any
+	if role != "all" && role != "" {
+		conditions = append(conditions, "role = ?")
+		args = append(args, role)
+	}
+	if q := strings.TrimSpace(query); q != "" {
+		// Match literal underscores and percent signs, including in mixed Chinese/ASCII names.
+		conditions = append(conditions, "instr(lower(username), lower(?)) > 0")
+		args = append(args, q)
+	}
+	where := ""
+	if len(conditions) > 0 {
+		where = " WHERE " + strings.Join(conditions, " AND ")
+	}
+	var all, admins, regular, total int
+	filteredCount := "COUNT(*)"
+	if where != "" {
+		filteredCount += " FILTER (" + where + ")"
+	}
+	counts := `SELECT COUNT(*), COUNT(*) FILTER (WHERE role='admin'), COUNT(*) FILTER (WHERE role='user'), ` + filteredCount + " FROM users"
+	if err := tx.QueryRowContext(ctx, counts, args...).Scan(&all, &admins, &regular, &total); err != nil {
+		return nil, err
+	}
+	size = max(1, min(100, size))
+	page = max(1, min(page, (total+size-1)/size))
+	rows, err := tx.QueryContext(ctx, userListQuery+where+userListOrder+" LIMIT ? OFFSET ?", append(args, size, (page-1)*size)...)
+	if err != nil {
+		return nil, err
+	}
+	users, err := readUserList(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &UserPage{Users: users, Page: page, PageSize: size, Total: total, Counts: map[string]int{"all": all, "admin": admins, "user": regular}}, nil
 }
 
 func (s *DB) CountUsers() (int, error) {
@@ -204,12 +266,13 @@ func (s *DB) GetAdminStats() (*model.AdminStats, error) {
 	err := s.db.QueryRow(`
 		SELECT * FROM
 			(SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 1) FROM users),
-			(SELECT COUNT(*), COUNT(*) FILTER (WHERE enabled = 1) FROM sources),
+			(`+sourceStatsQuery+`),
 			(SELECT COUNT(*), COUNT(*) FILTER (WHERE status IN ('downloading','merging')),
 			        COUNT(*) FILTER (WHERE status = 'completed'),
 			        COALESCE(SUM(total_bytes) FILTER (WHERE status = 'completed'), 0)
 			 FROM download_tasks)
 	`).Scan(&stats.TotalUsers, &stats.ActiveUsers, &stats.TotalSources, &stats.EnabledSources,
+		&stats.CheckedSources, &stats.OnlineSources, &stats.AverageLatencyMs,
 		&stats.TotalTasks, &stats.ActiveTasks, &stats.CompletedTasks, &stats.TotalStorageBytes)
 	if err != nil {
 		return nil, err

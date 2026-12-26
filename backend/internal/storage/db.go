@@ -231,6 +231,7 @@ func (s *DB) createTables() error {
 		`CREATE INDEX IF NOT EXISTS idx_tasks_user_title_ep ON download_tasks(user_id, title, episode);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_auto_merge ON download_tasks(auto_merge_batch_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_relative_path ON download_tasks(relative_path);`,
+		`CREATE INDEX IF NOT EXISTS idx_users_created_id ON users(created_at, id);`,
 		`CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);`,
 		`CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);`,
 		// Usernames must be unique case-insensitively: Windows directories are

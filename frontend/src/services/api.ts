@@ -10,6 +10,7 @@ import {
   User,
   AuthResponse,
   AdminStats,
+  AdminUserPage,
   UserRole,
   TempStats,
   VacuumResult,
@@ -18,6 +19,8 @@ import {
   SystemHealthReport,
 } from '../types';
 
+import { countUsersByRole, filterUsers, type UserRoleFilter } from '../utils/userList';
+import { clampPage, pageCount, paginateSlice } from '../utils/pagination';
 import { createSSEManager } from './sseClient';
 import { authFetch, checkAuthError } from './authTransport';
 
@@ -478,16 +481,26 @@ export const api = {
   },
 
   // Admin Management
-  async getAdminStats(): Promise<AdminStats> {
-    return request<AdminStats>(`/admin/stats`, {}, '获取统计信息失败');
+  async getAdminStats(signal?: AbortSignal): Promise<AdminStats> {
+    return request<AdminStats>(`/admin/stats`, { signal }, '获取统计信息失败');
   },
 
-  async getSystemHealth(): Promise<SystemHealthReport> {
-    return request<SystemHealthReport>(`/admin/health`, {}, '获取系统健康体检报告失败');
+  async getSystemHealth(signal?: AbortSignal): Promise<SystemHealthReport> {
+    return request<SystemHealthReport>(`/admin/health`, { signal }, '获取系统健康体检报告失败');
   },
 
-  async getAdminUsers(): Promise<User[]> {
-    return (await request<User[]>(`/admin/users`, {}, '获取用户列表失败')) || [];
+  async getAdminUsers(page: number, pageSize: number, role: UserRoleFilter, query: string, signal?: AbortSignal): Promise<AdminUserPage> {
+    const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize), role, q: query.trim() });
+    const data = await request<AdminUserPage | User[]>('/admin/users?' + params, { signal }, '获取用户列表失败');
+    if (!Array.isArray(data)) return data;
+
+    // Older deployments return every account even when pagination is requested.
+    const filtered = filterUsers(data, role, query);
+    const current = clampPage(page, pageCount(filtered.length, pageSize));
+    return {
+      page: current, pageSize, total: filtered.length, counts: countUsersByRole(data),
+      users: paginateSlice(filtered, current, pageSize),
+    };
   },
 
   async createAdminUser(username: string, password: string, role: UserRole): Promise<User> {
