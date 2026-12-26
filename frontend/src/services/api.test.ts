@@ -37,6 +37,18 @@ describe('API session responses', () => {
     vi.restoreAllMocks();
   });
 
+  it('sends a settings patch in one request and returns the applied values', async () => {
+    const { api } = await import('./api');
+    const data = { maxDownloadSpeedMB: 0, allowRegistration: false, maxConcurrentTasks: 20 };
+    fetchMock.mockResolvedValueOnce(Response.json({ code: 200, data }));
+    const changes = { maxDownloadSpeedMB: 0, allowRegistration: false };
+    expect(await api.updateSettings(changes)).toEqual(data);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith('/api/settings', expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify(changes),
+    }));
+  });
+
   it('requests paged users and handles servers that still return all rows', async () => {
     const { api } = await import('./api');
     const rows = [{ username: 'alice', role: 'admin' }, { username: 'test_A', role: 'user' }, { username: 'test_B', role: 'user' }];

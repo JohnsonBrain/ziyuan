@@ -393,14 +393,14 @@ export const api = {
     return request<Settings>(`/settings`, {}, '获取系统设置失败');
   },
 
-  async updateSettings(settings: Settings): Promise<void> {
-    await request<void>(`/settings`, { method: 'PUT', body: JSON.stringify(settings) }, '更新系统设置失败');
+  async updateSettings(changes: Partial<Omit<Settings, 'jwtSecret'>>): Promise<Settings> {
+    const applied = await request<Settings>('/settings', { method: 'PATCH', body: JSON.stringify(changes) }, '更新系统设置失败');
+    if (!applied) throw new Error('未收到服务器保存后的配置，请刷新核对');
+    return applied;
   },
 
   async testFFmpeg(ffmpegPath: string): Promise<{ valid: boolean; version?: string; resolvedPath?: string }> {
-    return (
-      (await request<{ valid: boolean; version?: string; resolvedPath?: string }>(`/settings/test-ffmpeg`, { method: 'POST', body: JSON.stringify({ ffmpegPath }) }, '测试 FFmpeg 失败')) || { valid: true }
-    );
+    return request('/settings/test-ffmpeg', { method: 'POST', body: JSON.stringify({ ffmpegPath }) }, '测试 FFmpeg 失败');
   },
 
   async testDirectory(directory: string): Promise<{
@@ -410,15 +410,7 @@ export const api = {
     availableFormat?: string;
     message?: string;
   }> {
-    return (
-      (await request<{
-        valid: boolean;
-        path: string;
-        absPath?: string;
-        availableFormat?: string;
-        message?: string;
-      }>(`/settings/test-dir`, { method: 'POST', body: JSON.stringify({ directory }) }, '测试目录权限失败')) || { valid: true, path: directory }
-    );
+    return request('/settings/test-dir', { method: 'POST', body: JSON.stringify({ directory }) }, '测试目录权限失败');
   },
 
   async getSystemInfo(): Promise<SystemInfo> {

@@ -1,5 +1,5 @@
 import { getErrorMessage } from '../utils/error';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Settings,
   Save,
@@ -17,29 +17,45 @@ import {
   Zap,
   Loader2,
 } from 'lucide-react';
-import { Settings as SettingsType, SystemInfo, TempStats } from '../types';
+import type { Settings as SettingsType } from '../types';
 import { api } from '../services/api';
 import { useToast } from '../components/Toast';
 import { ConfirmModal } from '../components/ConfirmModal';
 
+function useSettingsQuery<T>(load: () => Promise<T>) {
+  const [data, setData] = useState<T | null>(null);
+  const [failure, setFailure] = useState('');
+  const latest = useRef<symbol>();
+  const refresh = useCallback(async () => {
+    const request = Symbol();
+    latest.current = request;
+    setFailure('');
+    setData(null);
+    try {
+      const result = await load();
+      if (!result) throw new Error('未收到有效数据');
+      if (latest.current === request) setData(result);
+    } catch (err) {
+      if (latest.current === request) setFailure(getErrorMessage(err) || '请求失败');
+    }
+  }, [load]);
+  useEffect(() => {
+    void refresh();
+    return () => { latest.current = undefined; };
+  }, [refresh]);
+  return { data, failure, refresh, setData };
+}
+
 export const SettingsPage: React.FC = () => {
   const { success, error } = useToast();
-  const [settings, setSettings] = useState<SettingsType>({
-    downloadDir: './downloads',
-    maxConcurrentTasks: 3,
-    maxThreadsPerTask: 8,
-    enableFFmpeg: true,
-    ffmpegPath: 'ffmpeg',
-    allowRegistration: true,
-    minFreeDiskGB: 1,
-    maxDownloadSpeedMB: 0,
-  });
-
-  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
-  const [tempStats, setTempStats] = useState<TempStats | null>(null);
-  const [loading, setLoading] = useState(true);
+  const config = useSettingsQuery(api.getSettings);
+  const environment = useSettingsQuery(api.getSystemInfo);
+  const cache = useSettingsQuery(api.getTempStats);
+  const systemInfo = environment.data;
+  const tempStats = cache.data;
+  const [draft, setSettings] = useState<SettingsType | null>(null);
+  const settings = draft ?? config.data;
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
   const [cleaningTemp, setCleaningTemp] = useState(false);
   const [showCleanConfirm, setShowCleanConfirm] = useState(false);
   const [vacuuming, setVacuuming] = useState(false);
@@ -52,19 +68,18 @@ export const SettingsPage: React.FC = () => {
   } | null>(null);
 
   const handleTestFFmpeg = async () => {
+    if (!settings) return;
     setTestingFFmpeg(true);
     setFfmpegTestResult(null);
     try {
       const res = await api.testFFmpeg(settings.ffmpegPath);
+      if (!res?.valid) throw new Error('未能验证 FFmpeg 路径');
       setFfmpegTestResult({
         success: true,
         version: res.version,
         message: res.version ? `探测就绪: ${res.version}` : 'FFmpeg 测试成功，环境就绪',
       });
       success('FFmpeg 路径测试成功！');
-      // Refresh system info card to sync readiness badge
-      const info = await api.getSystemInfo();
-      setSystemInfo(info);
     } catch (err) {
       setFfmpegTestResult({
         success: false,
@@ -85,19 +100,19 @@ export const SettingsPage: React.FC = () => {
   } | null>(null);
 
   const handleTestDir = async () => {
+    if (!settings) return;
     setTestingDir(true);
     setDirTestResult(null);
     try {
       const res = await api.testDirectory(settings.downloadDir);
+      if (!res?.valid) throw new Error('未能验证目录写入权限');
       setDirTestResult({
         success: true,
         availableFormat: res.availableFormat,
         absPath: res.absPath,
-        message: `目录权限验证通过！可用空间: ${res.availableFormat || '充足'}${res.absPath ? ` (${res.absPath})` : ''}`,
+        message: `目录权限验证通过！可用空间 ${res.availableFormat || '未知'}${res.absPath ? ` (${res.absPath})` : ''}`,
       });
       success('目录写入权限探测成功！');
-      const info = await api.getSystemInfo();
-      setSystemInfo(info);
     } catch (err) {
       setDirTestResult({
         success: false,
@@ -109,39 +124,25 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const fetchTempStats = async () => {
-    try {
-      const stats = await api.getTempStats();
-      setTempStats(stats);
-    } catch (err) {
-      console.warn('获取分片缓存统计失败:', err);
-    }
-  };
-
-  useEffect(() => {
-    Promise.all([api.getSettings(), api.getSystemInfo(), api.getTempStats().catch(() => null)])
-      .then(([s, info, tStats]) => {
-        setSettings(s);
-        setSystemInfo(info);
-        if (tStats) setTempStats(tStats);
-      })
-      .catch((err) => {
-        error(`加载系统配置失败: ${getErrorMessage(err) || err}`);
-      })
-      .finally(() => setLoading(false));
-  }, [error]);
+  const changes = Object.fromEntries(Object.entries(draft ?? {}).filter(
+    ([key, value]) => key !== 'jwtSecret' && value !== config.data?.[key as keyof SettingsType],
+  ));
+  const canSave = !saving && !testingDir && !testingFFmpeg && Object.keys(changes).length > 0;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSave) return;
     setSaving(true);
     try {
-      await api.updateSettings(settings);
-      setSaved(true);
+      const applied = await api.updateSettings(changes);
+      config.setData(applied);
+      setSettings(null);
       success('系统与下载配置保存成功！');
-      setTimeout(() => setSaved(false), 3000);
-      // Refresh system info to reflect new downloadDir disk space if changed
-      const info = await api.getSystemInfo();
-      setSystemInfo(info);
+      const moved = applied.downloadDir !== config.data?.downloadDir;
+      if (moved) void cache.refresh();
+      if (moved || applied.ffmpegPath !== config.data?.ffmpegPath) void environment.refresh();
+      if (applied.downloadDir !== settings?.downloadDir) setDirTestResult(null);
+      if (applied.ffmpegPath !== settings?.ffmpegPath) setFfmpegTestResult(null);
     } catch (err) {
       error(`保存设置失败: ${getErrorMessage(err) || err}`);
     } finally {
@@ -155,12 +156,11 @@ export const SettingsPage: React.FC = () => {
     try {
       const res = await api.cleanTemp(cleanAll);
       success(`清理完成！已移除 ${res.cleanedFolders} 个临时目录，释放 ${res.cleanedFormat || res.freedFormat || '0 B'} 空间`);
-      await fetchTempStats();
-      const newInfo = await api.getSystemInfo();
-      setSystemInfo(newInfo);
     } catch (err) {
       error(`清理分片缓存失败: ${getErrorMessage(err) || err}`);
     } finally {
+      void cache.refresh();
+      void environment.refresh();
       setCleaningTemp(false);
     }
   };
@@ -180,8 +180,7 @@ export const SettingsPage: React.FC = () => {
       success(
         `数据库整理完成！释放了 ${res.freedFormat} 空间（压缩前: ${res.sizeBeforeFormat} -> 当前: ${res.sizeAfterFormat}）`
       );
-      const newInfo = await api.getSystemInfo();
-      setSystemInfo(newInfo);
+      void environment.refresh();
     } catch (err) {
       error(`数据库整理失败: ${getErrorMessage(err) || err}`);
     } finally {
@@ -216,16 +215,21 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  if (loading) {
+  if (config.failure) {
+    return (
+      <div role="alert" className="py-20 text-center text-sm text-rose-300">
+        <p>加载系统配置失败，{config.failure}</p>
+        <button className="mt-3 text-indigo-300 underline" onClick={config.refresh}>重新加载配置</button>
+      </div>
+    );
+  }
+  if (!settings || !config.data) {
     return <div className="py-20 text-center text-sm text-slate-500">加载系统配置中...</div>;
   }
 
   const disk = systemInfo?.diskSpace;
-  const isDiskLow =
-    disk &&
-    settings.minFreeDiskGB &&
-    settings.minFreeDiskGB > 0 &&
-    disk.availableBytes < settings.minFreeDiskGB * 1024 * 1024 * 1024;
+  const threshold = config.data.minFreeDiskGB ?? 1;
+  const isDiskLow = disk && threshold > 0 && disk.availableBytes < threshold * 1024 ** 3;
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
@@ -303,7 +307,7 @@ export const SettingsPage: React.FC = () => {
               <p className="text-[11px] text-rose-400 flex items-center space-x-1 pt-1">
                 <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  当前分区可用空间已低于系统安全防护阈值 ({settings.minFreeDiskGB} GB)，新下载任务与合流操作将被自动限制。
+                  当前分区可用空间已低于系统安全防护阈值 ({threshold} GB)，新下载任务与合流操作将被自动限制。
                 </span>
               </p>
             )}
@@ -313,10 +317,12 @@ export const SettingsPage: React.FC = () => {
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div className="bg-slate-950 p-3 rounded-xl border border-slate-800/80 flex items-center justify-between">
             <span className="text-slate-400">FFmpeg 转码环境:</span>
-            {systemInfo?.hasFFmpeg ? (
+            {!systemInfo ? (
+              <span className="text-slate-400">{environment.failure ? '未知' : '正在检测…'}</span>
+            ) : systemInfo.hasFFmpeg ? (
               <span className="text-emerald-400 font-semibold flex items-center space-x-1">
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>已检测就绪 (自动封装 MP4)</span>
+                <span>{config.data.enableFFmpeg ? '已就绪，自动封装 MP4' : '已就绪，自动封装已关闭'}</span>
               </span>
             ) : (
               <span className="text-amber-400 font-semibold flex items-center space-x-1">
@@ -328,11 +334,17 @@ export const SettingsPage: React.FC = () => {
 
           <div className="bg-slate-950 p-3 rounded-xl border border-slate-800/80 flex items-center justify-between">
             <span className="text-slate-400">下载根目录:</span>
-            <span className="text-slate-200 font-mono truncate max-w-[180px]" title={settings.downloadDir}>
-              {settings.downloadDir}
+            <span className="text-slate-200 font-mono truncate max-w-[180px]" title={config.data.downloadDir}>
+              {config.data.downloadDir}
             </span>
           </div>
         </div>
+        {environment.failure && (
+          <p role="alert" className="text-xs text-amber-300">
+            运行环境获取失败，{environment.failure}
+            <button className="ml-2 underline" onClick={environment.refresh}>重新检测</button>
+          </p>
+        )}
       </div>
 
       {/* Temp Segments GC & Maintenance Card */}
@@ -349,11 +361,8 @@ export const SettingsPage: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => {
-              fetchTempStats();
-              api.getSystemInfo().then(setSystemInfo);
-            }}
-            disabled={cleaningTemp}
+            onClick={cache.refresh}
+            disabled={cleaningTemp || (!tempStats && !cache.failure)}
             className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:bg-slate-800 text-slate-300 text-xs transition"
             title="刷新缓存统计"
           >
@@ -362,38 +371,43 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
-            <div className="text-slate-400 flex items-center justify-between">
-              <span>分片缓存目录数</span>
-              <span className="font-semibold text-slate-200">{tempStats?.totalFolders ?? 0} 个</span>
+        {!tempStats ? (
+          <p className="text-xs text-slate-400">
+            {cache.failure ? `分片缓存统计失败，${cache.failure}。请点击刷新重试。` : '正在统计分片缓存…'}
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
+              <div className="text-slate-400 flex items-center justify-between">
+                <span>分片缓存目录数</span>
+                <span className="font-semibold text-slate-200">{tempStats.totalFolders} 个</span>
+              </div>
+              <div className="text-slate-400 flex items-center justify-between">
+                <span>总占用磁盘空间</span>
+                <span className="font-mono font-semibold text-indigo-400">{tempStats.totalFormat}</span>
+              </div>
+              <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-800/60">
+                包含所有进行中、暂停及待合成任务的分片数据
+              </p>
             </div>
-            <div className="text-slate-400 flex items-center justify-between">
-              <span>总占用磁盘空间</span>
-              <span className="font-mono font-semibold text-indigo-400">{tempStats?.totalFormat ?? '0 B'}</span>
-            </div>
-            <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-800/60">
-              包含所有进行中、暂停及待合成任务的分片数据
-            </p>
-          </div>
 
-          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
-            <div className="text-slate-400 flex items-center justify-between">
-              <span>孤立残留碎片目录</span>
-              <span className={`font-semibold ${(tempStats?.orphanedFolders ?? 0) > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
-                {tempStats?.orphanedFolders ?? 0} 个
-              </span>
+            <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
+              <div className="text-slate-400 flex items-center justify-between">
+                <span>孤立残留碎片目录</span>
+                <span className={`font-semibold ${tempStats.orphanedFolders > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                  {tempStats.orphanedFolders} 个
+                </span>
+              </div>
+              <div className="text-slate-400 flex items-center justify-between">
+                <span>孤立碎片可释放大小</span>
+                <span className="font-mono font-semibold text-amber-400">{tempStats.orphanedFormat}</span>
+              </div>
+              <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-800/60">
+                对应任务已被删除或合成完毕后未完全清理的历史残留
+              </p>
             </div>
-            <div className="text-slate-400 flex items-center justify-between">
-              <span>孤立碎片可释放大小</span>
-              <span className="font-mono font-semibold text-amber-400">{tempStats?.orphanedFormat ?? '0 B'}</span>
-            </div>
-            <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-800/60">
-              对应任务已被删除或合成完毕后未完全清理的历史残留
-            </p>
           </div>
-        </div>
-
+        )}
         <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
           <button
             type="button"
@@ -442,303 +456,308 @@ export const SettingsPage: React.FC = () => {
             }`}
           >
             <AlertCircle className="h-3.5 w-3.5" />
-            <span>清空所有未完成分片缓存</span>
+            <span>清空未运行任务的分片缓存</span>
           </button>
         </div>
       </div>
 
       {/* Settings Form */}
-      <form onSubmit={handleSave} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
-        <div>
-          <div className="flex items-center justify-between mb-1.5">
-            <label className="text-xs font-semibold text-slate-300">
-              本地下载目录 (绝对路径或相对路径)
-            </label>
-            <button
-              type="button"
-              onClick={handleTestDir}
-              disabled={testingDir}
-              className="flex items-center space-x-1.5 px-3 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 border border-indigo-500/30 text-xs font-medium transition disabled:opacity-50"
-            >
-              {testingDir ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>正在探测...</span>
-                </>
-              ) : (
-                <>
-                  <HardDrive className="h-3.5 w-3.5" />
-                  <span>测试目录权限</span>
-                </>
-              )}
-            </button>
-          </div>
-          <input
-            type="text"
-            value={settings.downloadDir}
-            onChange={(e) => {
-              setSettings({ ...settings, downloadDir: e.target.value });
-              setDirTestResult(null);
-            }}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
-          />
-          {dirTestResult && (
-            <div
-              className={`mt-2 p-2.5 rounded-xl border text-xs flex items-center space-x-2 ${
-                dirTestResult.success
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-              }`}
-            >
-              {dirTestResult.success ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-              ) : (
-                <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-              )}
-              <span className="truncate">{dirTestResult.message}</span>
-            </div>
-          )}
-          <span className="text-[11px] text-slate-500 mt-1 block">
-            下载的视频将保存在该目录下，通过浏览器可直接在线串流预览或播放
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div>
-            <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-              最大同时下载任务数 (1 ~ 10)
-            </label>
-            <input
-              type="number"
-              min="1"
-              max="10"
-              value={settings.maxConcurrentTasks}
-              onChange={(e) =>
-                setSettings({ ...settings, maxConcurrentTasks: parseInt(e.target.value) || 1 })
-              }
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-              分片并发协程数 (2 ~ 32)
-            </label>
-            <input
-              type="number"
-              min="2"
-              max="32"
-              value={settings.maxThreadsPerTask}
-              onChange={(e) =>
-                setSettings({ ...settings, maxThreadsPerTask: parseInt(e.target.value) || 2 })
-              }
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-            />
-            <span className="text-[11px] text-slate-500 mt-1 block">
-              针对 M3U8 分片并发拉取，推荐 8 ~ 16
-            </span>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1">
-              <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
-              <span>磁盘安全防护阈值 (GB)</span>
-            </label>
-            <input
-              type="number"
-              min="0"
-              max="500"
-              value={settings.minFreeDiskGB ?? 1}
-              onChange={(e) =>
-                setSettings({ ...settings, minFreeDiskGB: Math.max(0, parseInt(e.target.value) || 0) })
-              }
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-            />
-            <div className="flex flex-wrap gap-1.5 mt-2">
-              {[
-                { label: '不限制', value: 0 },
-                { label: '1 GB', value: 1 },
-                { label: '5 GB', value: 5 },
-                { label: '10 GB', value: 10 },
-                { label: '20 GB', value: 20 },
-              ].map((preset) => (
-                <button
-                  key={preset.value}
-                  type="button"
-                  onClick={() => setSettings({ ...settings, minFreeDiskGB: preset.value })}
-                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-                    (settings.minFreeDiskGB ?? 1) === preset.value
-                      ? 'bg-indigo-600 text-white font-semibold'
-                      : 'bg-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-700/80'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <span className="text-[11px] text-slate-500 mt-1 block">
-              低于此值自动拦截新任务，设 0 不限制
-            </span>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1">
-              <Gauge className="h-3.5 w-3.5 text-indigo-400" />
-              <span>全局下载限速 (MB/s)</span>
-            </label>
-            <input
-              type="number"
-              step="0.5"
-              min="0"
-              max="500"
-              value={settings.maxDownloadSpeedMB ?? 0}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  maxDownloadSpeedMB: Math.max(0, parseFloat(e.target.value) || 0),
-                })
-              }
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-            />
-            <div className="flex flex-wrap gap-1.5 mt-2">
-              {[
-                { label: '不限速', value: 0 },
-                { label: '5 MB/s', value: 5 },
-                { label: '10 MB/s', value: 10 },
-                { label: '20 MB/s', value: 20 },
-                { label: '50 MB/s', value: 50 },
-              ].map((preset) => (
-                <button
-                  key={preset.value}
-                  type="button"
-                  onClick={() => setSettings({ ...settings, maxDownloadSpeedMB: preset.value })}
-                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-                    (settings.maxDownloadSpeedMB ?? 0) === preset.value
-                      ? 'bg-indigo-600 text-white font-semibold'
-                      : 'bg-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-700/80'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <span className="text-[11px] text-slate-500 mt-1 block">
-              设 0 为不限速，设定后全局并发带宽受控
-            </span>
-          </div>
-        </div>
-
-        <div className="pt-2 border-t border-slate-800/80 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <span className="text-xs font-semibold text-slate-300 block">优先启用 FFmpeg 转封装 MP4</span>
-              <span className="text-[11px] text-slate-500">
-                开启后，所有 TS 分片下载完成后调用 FFmpeg 极速合成为标准 MP4
-              </span>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.enableFFmpeg}
-              onChange={(e) => setSettings({ ...settings, enableFFmpeg: e.target.checked })}
-              className="h-4 w-4 rounded bg-slate-950 border-slate-700 text-indigo-600 focus:ring-0"
-            />
-          </div>
-
+      <form onSubmit={handleSave}>
+        <fieldset disabled={saving} className="min-w-0 bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-semibold text-slate-300">
-                FFmpeg 执行路径
+                本地下载目录 (绝对路径或相对路径)
               </label>
               <button
                 type="button"
-                onClick={handleTestFFmpeg}
-                disabled={testingFFmpeg}
-                className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 border border-indigo-500/30 text-xs font-medium transition cursor-pointer"
-                title="即时验证该路径下的 FFmpeg 是否可被系统执行并抓取版本"
+                onClick={handleTestDir}
+                disabled={testingDir || !settings.downloadDir.trim()}
+                className="flex items-center space-x-1.5 px-3 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 border border-indigo-500/30 text-xs font-medium transition disabled:opacity-50"
               >
-                {testingFFmpeg ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                {testingDir ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>正在探测...</span>
+                  </>
                 ) : (
-                  <Zap className="h-3 w-3" />
+                  <>
+                    <HardDrive className="h-3.5 w-3.5" />
+                    <span>测试目录权限</span>
+                  </>
                 )}
-                <span>{testingFFmpeg ? '测试中...' : '测试路径连通性'}</span>
               </button>
             </div>
             <input
               type="text"
-              value={settings.ffmpegPath}
+              value={settings.downloadDir}
+              disabled={testingDir}
+              required
+              aria-label="本地下载目录"
               onChange={(e) => {
-                setSettings({ ...settings, ffmpegPath: e.target.value });
-                setFfmpegTestResult(null);
+                setSettings({ ...settings, downloadDir: e.target.value });
+                setDirTestResult(null);
               }}
-              placeholder="ffmpeg 或完整路径如 G:\Tools\ffmpeg\bin\ffmpeg.exe"
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
             />
-            {ffmpegTestResult && (
+            {dirTestResult && (
               <div
-                className={`mt-2 p-2.5 rounded-xl border text-xs flex items-center space-x-2 animate-in fade-in duration-200 ${
-                  ffmpegTestResult.success
+                className={`mt-2 p-2.5 rounded-xl border text-xs flex items-center space-x-2 ${
+                  dirTestResult.success
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                     : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
                 }`}
               >
-                {ffmpegTestResult.success ? (
+                {dirTestResult.success ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                 ) : (
                   <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
                 )}
-                <span className="font-mono truncate">{ffmpegTestResult.message}</span>
+                <span className="truncate">{dirTestResult.message}</span>
               </div>
             )}
+            <span className="text-[11px] text-slate-500 mt-1 block">
+              下载的视频将保存在该目录下，通过浏览器可直接在线串流预览或播放
+            </span>
           </div>
-        </div>
 
-        {/* Global Access & Registration Policy */}
-        <div className="pt-4 border-t border-slate-800/80 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
-              <div className="flex items-center space-x-1.5">
-                <UserPlus className="h-4 w-4 text-indigo-400" />
-                <span className="text-xs font-semibold text-slate-300">开放公开用户注册</span>
-              </div>
-              <span className="text-[11px] text-slate-500 mt-0.5 block">
-                开启时，未登录访客可通过登录窗口自主注册新普通账号；关闭后仅系统管理员可在管理页创建用户
+              <label htmlFor="maxConcurrentTasks" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                最大同时下载任务数 (1 ~ 20)
+              </label>
+              <input
+                id="maxConcurrentTasks"
+                type="number"
+                min="1"
+                max="20"
+                value={settings.maxConcurrentTasks}
+                onChange={(e) =>
+                  setSettings({ ...settings, maxConcurrentTasks: parseInt(e.target.value) || 1 })
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="maxThreadsPerTask" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                分片并发协程数 (1 ~ 32)
+              </label>
+              <input
+                id="maxThreadsPerTask"
+                type="number"
+                min="1"
+                max="32"
+                value={settings.maxThreadsPerTask}
+                onChange={(e) =>
+                  setSettings({ ...settings, maxThreadsPerTask: parseInt(e.target.value) || 1 })
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+              <span className="text-[11px] text-slate-500 mt-1 block">
+                针对 M3U8 分片并发拉取，推荐 8 ~ 16
               </span>
             </div>
-            <input
-              type="checkbox"
-              checked={settings.allowRegistration ?? true}
-              onChange={(e) => setSettings({ ...settings, allowRegistration: e.target.checked })}
-              className="h-4 w-4 rounded bg-slate-950 border-slate-700 text-indigo-600 focus:ring-0 cursor-pointer"
-            />
-          </div>
-        </div>
 
-        <div className="pt-4 flex items-center justify-end space-x-3">
-          {saved && (
-            <span className="text-xs text-emerald-400 font-medium flex items-center space-x-1">
-              <CheckCircle2 className="h-4 w-4" />
-              <span>配置保存成功！</span>
-            </span>
-          )}
-          <button
-            type="submit"
-            disabled={saving}
-            className={`flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition shadow-lg shadow-indigo-600/20 ${
-              saving ? 'opacity-70 cursor-not-allowed' : ''
-            }`}
-          >
-            <Save className="h-4 w-4" />
-            <span>{saving ? '保存中...' : '保存系统配置'}</span>
-          </button>
-        </div>
+            <div>
+              <label htmlFor="minFreeDiskGB" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1">
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                <span>磁盘安全防护阈值 (GB)</span>
+              </label>
+              <input
+                id="minFreeDiskGB"
+                type="number"
+                min="0"
+                max="500"
+                value={settings.minFreeDiskGB ?? 1}
+                onChange={(e) =>
+                  setSettings({ ...settings, minFreeDiskGB: Math.max(0, parseInt(e.target.value) || 0) })
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[
+                  { label: '不限制', value: 0 },
+                  { label: '1 GB', value: 1 },
+                  { label: '5 GB', value: 5 },
+                  { label: '10 GB', value: 10 },
+                  { label: '20 GB', value: 20 },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setSettings({ ...settings, minFreeDiskGB: preset.value })}
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      (settings.minFreeDiskGB ?? 1) === preset.value
+                        ? 'bg-indigo-600 text-white font-semibold'
+                        : 'bg-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-700/80'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-slate-500 mt-1 block">
+                低于此值自动拦截新任务，设 0 不限制
+              </span>
+            </div>
+
+            <div>
+              <label htmlFor="maxDownloadSpeedMB" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1">
+                <Gauge className="h-3.5 w-3.5 text-indigo-400" />
+                <span>全局下载限速 (MB/s)</span>
+              </label>
+              <input
+                id="maxDownloadSpeedMB"
+                type="number"
+                step="any"
+                min="0"
+                max="10000"
+                value={settings.maxDownloadSpeedMB ?? 0}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    maxDownloadSpeedMB: Math.max(0, parseFloat(e.target.value) || 0),
+                  })
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[
+                  { label: '不限速', value: 0 },
+                  { label: '5 MB/s', value: 5 },
+                  { label: '10 MB/s', value: 10 },
+                  { label: '20 MB/s', value: 20 },
+                  { label: '50 MB/s', value: 50 },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setSettings({ ...settings, maxDownloadSpeedMB: preset.value })}
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      (settings.maxDownloadSpeedMB ?? 0) === preset.value
+                        ? 'bg-indigo-600 text-white font-semibold'
+                        : 'bg-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-700/80'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-slate-500 mt-1 block">
+                设 0 为不限速，设定后全局并发带宽受控
+              </span>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-800/80 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-xs font-semibold text-slate-300 block">优先启用 FFmpeg 转封装 MP4</span>
+                <span className="text-[11px] text-slate-500">
+                  开启后，所有 TS 分片下载完成后调用 FFmpeg 极速合成为标准 MP4
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.enableFFmpeg}
+                onChange={(e) => setSettings({ ...settings, enableFFmpeg: e.target.checked })}
+                className="h-4 w-4 rounded bg-slate-950 border-slate-700 text-indigo-600 focus:ring-0"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-semibold text-slate-300">
+                  FFmpeg 执行路径
+                </label>
+                <button
+                  type="button"
+                  onClick={handleTestFFmpeg}
+                  disabled={testingFFmpeg}
+                  className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 border border-indigo-500/30 text-xs font-medium transition cursor-pointer"
+                  title="即时验证该路径下的 FFmpeg 是否可被系统执行并抓取版本"
+                >
+                  {testingFFmpeg ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Zap className="h-3 w-3" />
+                  )}
+                  <span>{testingFFmpeg ? '测试中...' : '测试路径连通性'}</span>
+                </button>
+              </div>
+              <input
+                type="text"
+                value={settings.ffmpegPath}
+                disabled={testingFFmpeg}
+                aria-label="FFmpeg 执行路径"
+                onChange={(e) => {
+                  setSettings({ ...settings, ffmpegPath: e.target.value });
+                  setFfmpegTestResult(null);
+                }}
+                placeholder="ffmpeg 或完整路径如 G:\Tools\ffmpeg\bin\ffmpeg.exe"
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
+              />
+              {ffmpegTestResult && (
+                <div
+                  className={`mt-2 p-2.5 rounded-xl border text-xs flex items-center space-x-2 animate-in fade-in duration-200 ${
+                    ffmpegTestResult.success
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {ffmpegTestResult.success ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                  )}
+                  <span className="font-mono truncate">{ffmpegTestResult.message}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Global Access & Registration Policy */}
+          <div className="pt-4 border-t border-slate-800/80 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="flex items-center space-x-1.5">
+                  <UserPlus className="h-4 w-4 text-indigo-400" />
+                  <span className="text-xs font-semibold text-slate-300">开放公开用户注册</span>
+                </div>
+                <span className="text-[11px] text-slate-500 mt-0.5 block">
+                  开启时，未登录访客可通过登录窗口自主注册新普通账号；关闭后仅系统管理员可在管理页创建用户
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.allowRegistration ?? true}
+                onChange={(e) => setSettings({ ...settings, allowRegistration: e.target.checked })}
+                className="h-4 w-4 rounded bg-slate-950 border-slate-700 text-indigo-600 focus:ring-0 cursor-pointer"
+              />
+            </div>
+          </div>
+
+          <div className="pt-4 flex items-center justify-end space-x-3">
+            <button
+              type="submit"
+              disabled={!canSave}
+              className={`flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition shadow-lg shadow-indigo-600/20 ${
+                !canSave ? 'opacity-60 cursor-not-allowed' : ''
+              }`}
+            >
+              <Save className="h-4 w-4" />
+              <span>{saving ? '保存中...' : '保存系统配置'}</span>
+            </button>
+          </div>
+        </fieldset>
       </form>
 
       {/* Clear All Chunks Confirm Modal */}
       <ConfirmModal
         isOpen={showCleanConfirm}
-        title="清空全部临时分片缓存"
-        message="确定要清空全部临时分片吗？这将删除所有正在下载或已暂停任务的本地未完成分片缓存。已下载完成的文件不受影响。"
+        title="清空未运行任务的分片缓存"
+        message="将清空未运行任务的分片缓存，包括暂停和失败任务。恢复时需要重新下载这些分片。正在下载或合并的任务及已完成的视频不受影响。"
         confirmText="确认清空全部"
         type="warning"
         loading={cleaningTemp}

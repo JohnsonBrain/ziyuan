@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -232,6 +233,31 @@ func (s *DB) GetTaskCounts(userID string) (TaskCountsSummary, error) {
 		}
 	}
 	return summary, rows.Err()
+}
+
+// UnfinishedTempFolders protects both the original task ID and the actual directory
+// recorded for a resumable download. Interrupted local merges cannot be resumed.
+func (s *DB) UnfinishedTempFolders() (map[string]bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`SELECT id, temp_dir FROM download_tasks
+	  WHERE status <> 'completed' AND NOT (status = 'failed' AND source_name = '本地合并' AND source_url = '')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := make(map[string]bool)
+	for rows.Next() {
+		var id, dir string
+		if err := rows.Scan(&id, &dir); err != nil {
+			return nil, err
+		}
+		names[id] = true
+		if dir != "" {
+			names[filepath.Base(dir)] = true
+		}
+	}
+	return names, rows.Err()
 }
 
 // CountUnfinishedTasks counts tasks that are not completed. Switching DownloadDir is only

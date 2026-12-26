@@ -161,6 +161,7 @@ export const DownloadsPage: React.FC = () => {
   const [showSpeedModal, setShowSpeedModal] = useState(false);
   const [editingSpeed, setEditingSpeed] = useState<number>(0);
   const [savingSpeed, setSavingSpeed] = useState(false);
+  const speedRevision = useRef(0);
 
   const handleOpenSpeedModal = () => {
     setEditingSpeed(maxDownloadSpeedMB);
@@ -170,17 +171,14 @@ export const DownloadsPage: React.FC = () => {
   const handleSaveSpeedLimit = async () => {
     try {
       setSavingSpeed(true);
-      const current = await api.getSettings();
-      const updated = {
-        ...current,
-        maxDownloadSpeedMB: Math.max(0, editingSpeed),
-      };
-      await api.updateSettings(updated);
-      setMaxDownloadSpeedMB(updated.maxDownloadSpeedMB);
+      const updated = await api.updateSettings({ maxDownloadSpeedMB: Math.max(0, editingSpeed) });
+      const speed = updated.maxDownloadSpeedMB ?? 0;
+      speedRevision.current++;
+      setMaxDownloadSpeedMB(speed);
       setShowSpeedModal(false);
       success(
-        updated.maxDownloadSpeedMB > 0
-          ? `全局下载限速已设定为 ${updated.maxDownloadSpeedMB} MB/s`
+        speed > 0
+          ? `全局下载限速已设定为 ${speed} MB/s`
           : '已解除全局下载限速 (不限速)'
       );
     } catch (err) {
@@ -272,10 +270,11 @@ export const DownloadsPage: React.FC = () => {
   const fetchDiskSpace = async (request: symbol) => {
     if (!user) return;
     try {
+      const revision = speedRevision.current;
       const data = await api.getDiskSpace();
       if (request !== activeRequest.current) return;
       setDiskSpaceData(data);
-      if (data && data.maxDownloadSpeedMB !== undefined) {
+      if (revision === speedRevision.current && data?.maxDownloadSpeedMB !== undefined) {
         setMaxDownloadSpeedMB(data.maxDownloadSpeedMB);
       }
     } catch (_) {}
@@ -2379,9 +2378,9 @@ export const DownloadsPage: React.FC = () => {
                 </label>
                 <input
                   type="number"
-                  step="0.5"
+                  step="any"
                   min="0"
-                  max="500"
+                  max="10000"
                   value={editingSpeed}
                   onChange={(e) => setEditingSpeed(Math.max(0, parseFloat(e.target.value) || 0))}
                   placeholder="0 代表不限制"

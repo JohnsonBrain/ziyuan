@@ -8,13 +8,13 @@ import { DownloadsPage } from './DownloadsPage';
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock('../services/api', () => ({
   api: {
-    getDownloadTasks: vi.fn(), getDownloadTasksPaged: vi.fn(), getDiskSpace: vi.fn(),
+    getDownloadTasks: vi.fn(), getDownloadTasksPaged: vi.fn(), getDiskSpace: vi.fn(), updateSettings: vi.fn(),
     getMediaToken: vi.fn(), subscribeDownloadEvents: vi.fn(() => vi.fn()), batchActionTasks: vi.fn(),
   },
 }));
 vi.mock('../context/AuthContext', () => {
   const user = { id: 'alice' };
-  return { useAuth: () => ({ user }) };
+  return { useAuth: () => ({ user, isAdmin: true }) };
 });
 vi.mock('../components/Toast', () => ({ useToast: () => toast }));
 
@@ -47,6 +47,25 @@ it('uses one task and disk request across local tabs and search', async () => {
   expect(screen.queryByText(task.title)).toBeNull();
   expect(api.getDownloadTasks).toHaveBeenCalledTimes(1);
   expect(api.getDiskSpace).toHaveBeenCalledTimes(1);
+});
+
+it('patches only the speed limit and ignores an older disk response', async () => {
+  let resolveDisk!: (data: Awaited<ReturnType<typeof api.getDiskSpace>>) => void;
+  vi.mocked(api.getDiskSpace).mockReturnValueOnce(new Promise(resolve => { resolveDisk = resolve; }));
+  vi.mocked(api.updateSettings).mockResolvedValueOnce({
+    downloadDir: './downloads', maxConcurrentTasks: 3, maxThreadsPerTask: 8,
+    enableFFmpeg: true, ffmpegPath: 'ffmpeg', maxDownloadSpeedMB: 10000,
+  });
+  await act(async () => { render(<DownloadsPage />); });
+  fireEvent.click(screen.getByText('设置限速'));
+  fireEvent.change(screen.getByPlaceholderText('0 代表不限制'), { target: { value: '12000' } });
+  await act(async () => { fireEvent.click(screen.getByText('立即应用')); });
+  expect(api.updateSettings).toHaveBeenCalledWith({ maxDownloadSpeedMB: 12000 });
+  await act(async () => resolveDisk({ maxDownloadSpeedMB: 1, diskSpace: {
+    totalBytes: 200, freeBytes: 100, availableBytes: 100, usedBytes: 100,
+    usagePercent: 50, totalFormat: '200 B', availableFormat: '100 B',
+  } }));
+  expect(screen.getByText('限速: 10000 MB/s')).toBeTruthy();
 });
 
 it('retains a completion event that arrives before a stale list response', async () => {

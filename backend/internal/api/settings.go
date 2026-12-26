@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"ziyuan-backend/internal/downloader"
@@ -19,8 +21,9 @@ import (
 )
 
 type SettingsHandler struct {
-	db  *storage.DB
-	mgr *downloader.Manager
+	updateMu sync.Mutex
+	db       *storage.DB
+	mgr      *downloader.Manager
 }
 
 func NewSettingsHandler(db *storage.DB, mgr *downloader.Manager) *SettingsHandler {
@@ -41,15 +44,23 @@ func (h *SettingsHandler) GetSettings(c *gin.Context) {
 }
 
 func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
-	var req model.Settings
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid request body"})
+	var fields map[string]json.RawMessage
+	if err := c.ShouldBindJSON(&fields); err != nil || len(fields) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "请提供要修改的配置项"})
 		return
 	}
 
+	// Serialize the entire read/modify/write sequence, including live rate changes.
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
 	current, err := h.db.GetSettings()
 	if err != nil {
 		internalError(c, "读取系统设置", err)
+		return
+	}
+	req := current
+	if !applySettingsFields(&req, fields, c.Request.Method != http.MethodPatch) {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "配置项名称或参数类型无效"})
 		return
 	}
 	if req.JWTSecret == "" || req.JWTSecret == "******" {
@@ -97,41 +108,58 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 	// FilePath/TempDir and resume into the old root, leaving temp dirs the new root's temp
 	// cleaner can never see or reclaim.
 	if current.DownloadDir != "" && req.DownloadDir != current.DownloadDir {
-		if h.mgr != nil {
-			if active := h.mgr.GetActiveTaskCount(); active > 0 {
-				c.JSON(http.StatusBadRequest, gin.H{
-					"code":    400,
-					"message": fmt.Sprintf("当前有 %d 个正在下载或合并中的任务，请先暂停所有任务后再修改存储目录", active),
-				})
-				return
-			}
-		}
-		unfinished, err := h.db.CountUnfinishedTasks()
-		if err != nil {
-			internalError(c, "检查未完成任务", err)
-			return
-		}
+		var unfinished int
+		unfinished, err = downloader.SaveSettingsIfIdle(h.db, h.mgr, req)
 		if unfinished > 0 {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"code":    400,
-				"message": fmt.Sprintf("当前还有 %d 个未完成（等待/暂停/失败）任务，它们会继续写入旧的存储目录。请先完成下载或删除这些任务后再修改存储目录", unfinished),
+				"message": "仍有未完成的下载或合并任务，请先完成或删除它们再修改存储目录",
 			})
 			return
 		}
+	} else {
+		err = h.db.SaveSettings(req)
 	}
-
-	if err := h.db.SaveSettings(req); err != nil {
+	if err != nil {
 		internalError(c, "保存系统设置", err)
 		return
 	}
 
 	if h.mgr != nil {
-		h.mgr.SetSpeedLimit(req.MaxDownloadSpeedMB)
-		h.mgr.TriggerSchedule()
+		if req.MaxDownloadSpeedMB != current.MaxDownloadSpeedMB {
+			h.mgr.SetSpeedLimit(req.MaxDownloadSpeedMB)
+		}
+		if req.MaxConcurrentTasks != current.MaxConcurrentTasks || req.MinFreeDiskGB != current.MinFreeDiskGB || req.DownloadDir != current.DownloadDir {
+			h.mgr.TriggerSchedule()
+		}
 	}
 
 	req.JWTSecret = "******"
 	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "settings updated successfully", "data": req})
+}
+
+// Decode only supplied fields so explicit false and zero remain meaningful.
+func applySettingsFields(req *model.Settings, fields map[string]json.RawMessage, legacy bool) bool {
+	targets := map[string]any{
+		"downloadDir":        &req.DownloadDir,
+		"maxConcurrentTasks": &req.MaxConcurrentTasks,
+		"maxThreadsPerTask":  &req.MaxThreadsPerTask,
+		"enableFFmpeg":       &req.EnableFFmpeg,
+		"ffmpegPath":         &req.FFmpegPath,
+		"allowRegistration":  &req.AllowRegistration,
+		"minFreeDiskGB":      &req.MinFreeDiskGB,
+		"maxDownloadSpeedMB": &req.MaxDownloadSpeedMB,
+	}
+	if legacy {
+		targets["jwtSecret"] = &req.JWTSecret
+	}
+	for key, raw := range fields {
+		target, ok := targets[key]
+		if !ok || string(raw) == "null" || json.Unmarshal(raw, target) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 type TestFFmpegReq struct {
@@ -140,7 +168,10 @@ type TestFFmpegReq struct {
 
 func (h *SettingsHandler) TestFFmpeg(c *gin.Context) {
 	var req TestFFmpegReq
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "FFmpeg 路径参数无效"})
+		return
+	}
 
 	targetPath := strings.TrimSpace(req.FFmpegPath)
 	var resolvedPath string
@@ -172,6 +203,7 @@ func (h *SettingsHandler) TestFFmpeg(c *gin.Context) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, resolvedPath, "-version")
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -209,7 +241,10 @@ type TestDirectoryReq struct {
 // TestDirectory tests if a download directory can be created and has write permission
 func (h *SettingsHandler) TestDirectory(c *gin.Context) {
 	var req TestDirectoryReq
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "目录参数无效"})
+		return
+	}
 
 	dir := strings.TrimSpace(req.Directory)
 	if dir == "" {

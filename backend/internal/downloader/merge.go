@@ -17,6 +17,9 @@ import (
 
 // MergeEpisodes merges multiple downloaded episodes of a series in order into a single MP4 video
 func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName, userID, username string) (*model.DownloadTask, error) {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+
 	settings, err := m.db.GetSettings()
 	if err != nil {
 		return nil, err
@@ -34,9 +37,6 @@ func (m *Manager) MergeEpisodes(title string, taskIDs []string, customOutputName
 	if ffmpegPath == "" {
 		return nil, fmt.Errorf("未检测到 FFmpeg 可执行程序，请在系统环境变量或系统设置中配置 FFmpeg 路径后重试")
 	}
-
-	m.controlMu.Lock()
-	defer m.controlMu.Unlock()
 
 	title = strings.TrimSpace(title)
 	m.mu.Lock()

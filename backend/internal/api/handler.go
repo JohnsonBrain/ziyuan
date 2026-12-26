@@ -181,6 +181,8 @@ func SetupRouter(db *storage.DB, agg *crawler.Aggregator, mgr *downloader.Manage
 			settingsGroup.GET("/", settingsHandler.GetSettings)
 			settingsGroup.PUT("", settingsHandler.UpdateSettings)
 			settingsGroup.PUT("/", settingsHandler.UpdateSettings)
+			settingsGroup.PATCH("", settingsHandler.UpdateSettings)
+			settingsGroup.PATCH("/", settingsHandler.UpdateSettings)
 			settingsGroup.POST("/test-ffmpeg", settingsHandler.TestFFmpeg)
 			settingsGroup.POST("/test-dir", settingsHandler.TestDirectory)
 		}

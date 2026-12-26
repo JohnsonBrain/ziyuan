@@ -105,6 +105,23 @@ func (m *Manager) saveTask(t *model.DownloadTask) {
 	}
 }
 
+// SaveSettingsIfIdle serializes a change of download root with task creation,
+// merge setup and cleanup. A positive count means the change was declined.
+func SaveSettingsIfIdle(db *storage.DB, mgr *Manager, settings model.Settings) (int, error) {
+	if mgr != nil {
+		mgr.controlMu.Lock()
+		defer mgr.controlMu.Unlock()
+		if active := mgr.GetActiveTaskCount(); active > 0 {
+			return active, nil
+		}
+	}
+	unfinished, err := db.CountUnfinishedTasks()
+	if err != nil || unfinished != 0 {
+		return unfinished, err
+	}
+	return 0, db.SaveSettings(settings)
+}
+
 // SetSpeedLimit dynamically updates global download rate limit in MB/s (0 = unlimited)
 func (m *Manager) SetSpeedLimit(speedMB float64) {
 	if m == nil || m.speedLimiter == nil {
@@ -129,18 +146,8 @@ func (m *Manager) recoverInterruptedTasks() bool {
 		slog.Error("cannot recover download queue", "error", err)
 		return false
 	}
-	settings, err := m.db.GetSettings()
-	if err != nil || settings.DownloadDir == "" {
-		return pending
-	}
-
-	// Clean up any stale merge temporary folders from interrupted merge jobs
-	if matches, err := filepath.Glob(filepath.Join(settings.DownloadDir, ".temp", "merge_*")); err == nil {
-		for _, mFolder := range matches {
-			_ = os.RemoveAll(mFolder)
-			slog.Info("cleaned up stale merge temp dir", "dir", mFolder)
-		}
-	}
+	// Leave merge directories to the orphan cleaner. A name prefix alone does
+	// not establish that the folder is unused by a resumable task.
 	return pending
 }
 

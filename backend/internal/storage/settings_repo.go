@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	"ziyuan-backend/internal/model"
@@ -25,6 +26,7 @@ func (s *DB) getSettingsFromDB() (model.Settings, error) {
 		EnableFFmpeg:       true,
 		FFmpegPath:         "ffmpeg",
 		AllowRegistration:  true,
+		MinFreeDiskGB:      1,
 		JWTSecret:          fallbackJWTSecret,
 	}
 
@@ -65,9 +67,7 @@ func (s *DB) getSettingsFromDB() (model.Settings, error) {
 				settings.JWTSecret = strings.TrimSpace(v)
 			}
 		case "minFreeDiskGB":
-			var val int
-			fmt.Sscanf(v, "%d", &val)
-			if val > 0 {
+			if val, err := strconv.Atoi(v); err == nil && val >= 0 {
 				settings.MinFreeDiskGB = val
 			}
 		case "maxDownloadSpeedMB":
@@ -80,9 +80,6 @@ func (s *DB) getSettingsFromDB() (model.Settings, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return settings, err
-	}
-	if settings.MinFreeDiskGB <= 0 {
-		settings.MinFreeDiskGB = 1
 	}
 	return settings, nil
 }
@@ -126,9 +123,8 @@ func (s *DB) SaveSettings(settings model.Settings) error {
 	}
 	defer tx.Rollback()
 
-	minGB := settings.MinFreeDiskGB
-	if minGB <= 0 {
-		minGB = 1
+	if settings.MinFreeDiskGB < 0 {
+		settings.MinFreeDiskGB = 1
 	}
 
 	pairs := map[string]string{
@@ -139,8 +135,8 @@ func (s *DB) SaveSettings(settings model.Settings) error {
 		"ffmpegPath":         settings.FFmpegPath,
 		"allowRegistration":  fmt.Sprintf("%t", settings.AllowRegistration),
 		"jwtSecret":          settings.JWTSecret,
-		"minFreeDiskGB":      fmt.Sprintf("%d", minGB),
-		"maxDownloadSpeedMB": fmt.Sprintf("%.2f", settings.MaxDownloadSpeedMB),
+		"minFreeDiskGB":      strconv.Itoa(settings.MinFreeDiskGB),
+		"maxDownloadSpeedMB": strconv.FormatFloat(settings.MaxDownloadSpeedMB, 'f', -1, 64),
 	}
 
 	stmt, err := tx.Prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
