@@ -103,6 +103,58 @@ async function submit(keyword: string) {
   await act(async () => { fireEvent.submit(input.closest('form')!); });
 }
 
+it('renders batches immediately, then saves only the final ranking and keeps input edits separate', async () => {
+  const storage = createMemoryStorage();
+  vi.stubGlobal('sessionStorage', storage);
+  const writes = vi.spyOn(storage, 'setItem');
+  const snapshots = () => writes.mock.calls.filter(([key]) => key === 'zy_search_cache');
+  let stream!: Parameters<typeof api.searchVideosStream>[1];
+  let finish!: () => void;
+  vi.mocked(api.searchVideosStream).mockImplementation((_keyword, options) => new Promise(resolve => {
+    stream = options;
+    finish = resolve;
+  }));
+  render(<SearchPage onGoToDownloads={vi.fn()} />);
+  writes.mockClear();
+  await submit('三体');
+  act(() => stream.onBatch({ source: 'A', finishedSources: 1, totalSources: 2, items: [video('三体前传')] }));
+  expect(screen.getByTitle('三体前传')).toBeTruthy();
+  act(() => stream.onBatch({ source: 'B', finishedSources: 2, totalSources: 2, items: [video('三体')] }));
+  expect(snapshots()).toHaveLength(0);
+  await act(async () => {
+    stream.onDone?.({ total: 2, keyword: '三体', orderedTitles: ['三体', '三体前传'] });
+    finish();
+  });
+  expect(screen.getAllByTitle(/^三体(前传)?$/).map(el => el.title)).toEqual(['三体', '三体前传']);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '下一部' } });
+  expect(snapshots()).toHaveLength(1);
+  expect(JSON.parse(snapshots()[0][1])).toMatchObject({ submittedKeyword: '三体', results: [{ title: '三体' }, { title: '三体前传' }] });
+  expect(storage.getItem('zy_search_draft')).toBe('下一部');
+});
+
+it('keeps a source that returns late and clears it when the next search has no such source', async () => {
+  vi.mocked(api.searchVideosStream).mockImplementation(async (keyword, options) => {
+    const other = video(keyword + '番外');
+    other.sources[0].sourceName = '另一源';
+    const total = keyword === '第三部' ? 1 : 2;
+    options.onBatch({ source: '另一源', finishedSources: 1, totalSources: total, items: [other] });
+    if (total === 2) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      options.onBatch({ source: '测试源', finishedSources: 2, totalSources: total, items: [video(keyword)] });
+    }
+    options.onDone?.({ total, keyword });
+  });
+  render(<SearchPage onGoToDownloads={vi.fn()} />);
+  await submit('第一部');
+  await screen.findByTitle('第一部');
+  fireEvent.change(screen.getByText('全部采集站点').closest('select')!, { target: { value: '测试源' } });
+  await submit('第二部');
+  await screen.findByTitle('第二部');
+  expect(screen.queryByTitle('第二部番外')).toBeNull();
+  await submit('第三部');
+  expect(await screen.findByTitle('第三部番外')).toBeTruthy();
+});
+
 it('keeps pagination with the submitted search and ignores an older page after a new search', async () => {
   vi.mocked(api.searchVideosStream).mockImplementation(async (keyword, options) => {
     options.onBatch({ source: '测试源', finishedSources: 1, totalSources: 1, items: [video(keyword)] });

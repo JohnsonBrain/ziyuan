@@ -28,6 +28,22 @@ export function mergeSearchResults(byTitle: Map<string, AggregatedVideo>, incomi
   return changed;
 }
 
+// Older servers omit the order. Keep any unmatched titles at the end so an
+// incomplete completion event never removes a result already on screen.
+export function orderStreamResults(byTitle: Map<string, AggregatedVideo>, titles: string[]): AggregatedVideo[] {
+  const remaining = new Map(byTitle);
+  const ordered: AggregatedVideo[] = [];
+  for (const title of titles) {
+    const key = title.trim().toLowerCase();
+    const item = remaining.get(key);
+    if (item) {
+      ordered.push(item);
+      remaining.delete(key);
+    }
+  }
+  return ordered.concat(Array.from(remaining.values()));
+}
+
 /** Smart semantic category mapping bridging upstream CMS subgenre tags. */
 export function matchCategory(typeName: string, category: string): boolean {
   if (!typeName) return false;

@@ -1,11 +1,5 @@
-import {
-  getErrorMessage } from '../utils/error';
-import React,
-  { useState,
-  useMemo,
-  useEffect,
-  useRef,
-  useCallback } from 'react';
+import { getErrorMessage } from '../utils/error';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   Search,
   Loader2,
@@ -34,7 +28,7 @@ import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { clearWatchProgress, isCurrentViewer } from '../utils/watchProgress';
 import { deduplicateSources } from '../utils/source';
-import { filterAndSortResults, mergeSearchResults } from '../utils/searchResults';
+import { filterAndSortResults, mergeSearchResults, orderStreamResults } from '../utils/searchResults';
 import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
 import { WatchHistorySection } from '../components/search/WatchHistorySection';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -75,7 +69,14 @@ const loadSearchCache = (): SearchCacheState => {
   try {
     const raw = sessionStorage.getItem('zy_search_cache');
     if (raw) {
-      return JSON.parse(raw);
+      const cached: SearchCacheState = JSON.parse(raw);
+      if (typeof cached.keyword === 'string' && Array.isArray(cached.results)) {
+        return {
+          ...cached,
+          submittedKeyword: cached.submittedKeyword ?? (cached.hasSearched ? cached.keyword : ''),
+          keyword: sessionStorage.getItem('zy_search_draft') ?? cached.keyword,
+        };
+      }
     }
   } catch (_) {}
   return {
@@ -102,9 +103,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
   const cachedState = useMemo(() => loadSearchCache(), []);
   const [keyword, setKeyword] = useState(cachedState.keyword);
-  const [submittedKeyword, setSubmittedKeyword] = useState(
-    cachedState.submittedKeyword ?? (cachedState.hasSearched ? cachedState.keyword : '')
-  );
+  const [submittedKeyword, setSubmittedKeyword] = useState(cachedState.submittedKeyword ?? '');
   const [loading, setLoading] = useState(false);
   const [streamProgress, setStreamProgress] = useState<{ finished: number; total: number; source: string } | null>(null);
   const [results, setResults] = useState<AggregatedVideo[]>(cachedState.results);
@@ -233,11 +232,25 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     return Array.from(list);
   }, [results]);
 
-  // Persist search state to sessionStorage so F5 or tab restoration never loses results
+  // Wait for all batches before deciding whether the previous source still exists.
+  useEffect(() => {
+    if (!loading && selectedSourceFilter !== '全部来源' && !availableSourcesList.includes(selectedSourceFilter)) {
+      setSelectedSourceFilter('全部来源');
+    }
+  }, [loading, selectedSourceFilter, availableSourcesList]);
+
+  // Editing the input must not serialize the entire result set on each keystroke.
   useEffect(() => {
     try {
+      sessionStorage.setItem('zy_search_draft', keyword);
+    } catch (_) {}
+  }, [keyword]);
+
+  useEffect(() => {
+    if (loading) return;
+    try {
       const stateToSave: SearchCacheState = {
-        keyword,
+        keyword: submittedKeyword,
         submittedKeyword,
         results,
         hasSearched,
@@ -249,7 +262,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
       };
       sessionStorage.setItem('zy_search_cache', JSON.stringify(stateToSave));
     } catch (_) {}
-  }, [keyword, submittedKeyword, results, hasSearched, selectedCategory, selectedYear, sortBy, currentPage, pageSize]);
+  }, [loading, submittedKeyword, results, hasSearched, selectedCategory, selectedYear, sortBy, currentPage, pageSize]);
 
   // Search History from localStorage
   const [history, setHistory] = useState<string[]>(() => {
@@ -601,8 +614,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
             setResults(Array.from(titleMap.values()));
           }
         },
-        onDone: () => {
+        onDone: ({ orderedTitles }) => {
           if (controller.signal.aborted) return;
+          if (orderedTitles?.length) setResults(orderStreamResults(titleMap, orderedTitles));
           setStreamProgress(null);
           setLoading(false);
           const totalFound = titleMap.size;

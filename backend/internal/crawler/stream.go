@@ -2,16 +2,18 @@ package crawler
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"ziyuan-backend/internal/model"
 )
+
+const searchWorkers = 28
 
 // SearchSourcesStream searches sources concurrently and streams progressive results as each source responds
 func (a *Aggregator) SearchSourcesStream(
@@ -41,128 +43,52 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 	}
 	a.mu.RUnlock()
 
-	var targetSources []model.Source
-	var err error
-
-	if len(sourceIDs) > 0 {
-		for _, id := range sourceIDs {
-			src, err := a.db.GetSourceByID(id)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
-			}
-			if err == nil && src.Enabled {
-				targetSources = append(targetSources, *src)
-			}
-		}
-	} else {
-		targetSources, err = a.db.GetAllSources(true)
-		if err != nil {
-			return nil, err
-		}
-		// Smart 3-tier priority scheduling:
-		// Tier 1: Tested responsive sources (LatencyMs > 0), ordered by lowest latency first
-		// Tier 2: Untested candidate sources (LastCheckAt == nil), ordered by resource volume descending
-		// Tier 3: Confirmed offline/timed-out sources (LastCheckAt != nil && LatencyMs <= 0), relegated to the end
-		getTier := func(s *model.Source) int {
-			if s.LatencyMs > 0 {
-				return 1
-			}
-			if s.LastCheckAt.IsZero() {
-				return 2
-			}
-			return 3
-		}
-
-		sort.SliceStable(targetSources, func(i, j int) bool {
-			tierI := getTier(&targetSources[i])
-			tierJ := getTier(&targetSources[j])
-			if tierI != tierJ {
-				return tierI < tierJ
-			}
-			if tierI == 1 {
-				return targetSources[i].LatencyMs < targetSources[j].LatencyMs
-			}
-			return targetSources[i].TotalResources > targetSources[j].TotalResources
-		})
+	targetSources, err := a.db.ListSearchSources(sourceIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(sourceIDs) == 0 {
 		// Circuit Breaker: filter out sources currently in circuit breaker cooldown first
-		var healthySources []model.Source
+		healthySources := targetSources[:0]
 		for _, s := range targetSources {
 			if !a.isCircuitOpen(s) {
 				healthySources = append(healthySources, s)
+				if len(healthySources) == 60 {
+					break
+				}
 			}
 		}
 		if len(targetSources) > 0 && len(healthySources) == 0 {
 			return nil, fmt.Errorf("所有已启用的采集源暂时不可用，请稍后重试")
 		}
 		targetSources = healthySources
-
-		// High-coverage aggregation: expand from legacy 25 to up to 60 sources
-		if len(targetSources) > 60 {
-			targetSources = targetSources[:60]
-		}
 	}
 
 	if len(targetSources) == 0 {
 		return []model.AggregatedVideo{}, nil
 	}
 
-	type searchResult struct {
-		source model.Source
-		items  []model.CMSVodItem
-		ok     bool
-	}
-
 	totalSources := len(targetSources)
-	resultChan := make(chan searchResult, totalSources)
-	var wg sync.WaitGroup
-	// Concurrency worker semaphore: expanded to 28 for faster throughput across 60 sources
-	sem := make(chan struct{}, 28)
-
 	fetchCtx, fetchCancel := context.WithTimeout(ctx, 6800*time.Millisecond)
 	defer fetchCancel()
 
+	// Queue first so later sources cannot take a slot ahead of higher-priority ones.
+	jobs := make(chan model.Source, totalSources)
 	for _, src := range targetSources {
-		wg.Add(1)
-		go func(s model.Source) {
-			defer wg.Done()
-
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-fetchCtx.Done():
-				resultChan <- searchResult{source: s, items: nil}
-				return
-			}
-
-			// Adaptive Crawl Timeout based on historically tested source latency:
-			// 1. Highly responsive sources (LatencyMs <= 600ms): 2.2s timeout
-			// 2. Medium responsiveness (LatencyMs <= 1800ms): 3.2s timeout
-			// 3. High latency or untested sources: 3.8s timeout
-			timeout := 3800 * time.Millisecond
-			if s.LatencyMs > 0 && s.LatencyMs <= 600 {
-				timeout = 2200 * time.Millisecond
-			} else if s.LatencyMs > 600 && s.LatencyMs <= 1800 {
-				timeout = 3200 * time.Millisecond
-			}
-
-			singleCtx, singleCancel := context.WithTimeout(fetchCtx, timeout)
-			defer singleCancel()
-
-			items, err := a.searchSingleSource(singleCtx, s, keyword, page)
-			if err != nil {
-				// Only blame the source when the source itself ran out of time. If the
-				// parent context is done, the client disconnected or the global deadline
-				// expired; counting those as failures used to trip the circuit breaker
-				// for completely healthy sources after three abandoned searches.
-				if fetchCtx.Err() == nil {
-					a.recordSourceFailure(s)
+		jobs <- src
+	}
+	close(jobs)
+	resultChan := make(chan searchResult, totalSources)
+	var wg sync.WaitGroup
+	for range min(searchWorkers, totalSources) {
+		wg.Go(func() {
+			for src := range jobs {
+				if fetchCtx.Err() != nil {
+					return
 				}
-				resultChan <- searchResult{source: s, items: nil}
-				return
+				resultChan <- a.fetchSearchSource(fetchCtx, src, keyword, page)
 			}
-			a.recordSourceSuccess(s)
-			resultChan <- searchResult{source: s, items: items, ok: true}
-		}(src)
+		})
 	}
 
 	go func() {
@@ -180,16 +106,25 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 		if res.ok {
 			successes++
 		}
-		var batchVideos []model.AggregatedVideo
-
+		// A source may list several versions of the same title. Publish only
+		// the final snapshot of each group, in first-seen order.
+		var touched []*model.AggregatedVideo
+		seen := make(map[*model.AggregatedVideo]bool)
 		for _, item := range res.items {
 			agg := mergeVodItemIntoAggregated(groupMap, &order, res.source, item)
-			if agg != nil {
-				batchVideos = append(batchVideos, *agg)
+			if onBatch != nil && agg != nil && !seen[agg] {
+				seen[agg] = true
+				touched = append(touched, agg)
 			}
 		}
 
-		if onBatch != nil && (len(batchVideos) > 0 || finishedCount == totalSources) {
+		if onBatch != nil && (len(touched) > 0 || finishedCount == totalSources) {
+			batchVideos := make([]model.AggregatedVideo, len(touched))
+			for i, agg := range touched {
+				batchVideos[i] = *agg
+				batchVideos[i].Sources = slices.Clone(agg.Sources)
+				sortSourcesByQuality(batchVideos[i].Sources)
+			}
 			onBatch(StreamBatchEvent{
 				SourceName:      res.source.Name,
 				FinishedSources: finishedCount,
@@ -199,17 +134,18 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 		}
 	}
 
-	results := make([]model.AggregatedVideo, 0, len(order))
-	for _, k := range order {
-		agg := groupMap[k]
-		sortSourcesByQuality(agg.Sources)
-		results = append(results, *agg)
-	}
-
 	// Smart relevance scoring: exact title match > prefix match > contains match > popularity
 	cleanKw := strings.ToLower(strings.TrimSpace(keyword))
-	calcScore := func(title string, sourcesCount int) int {
-		score := sourcesCount * 10
+	keywordLength := utf8.RuneCountInString(cleanKw)
+	type rankedVideo struct {
+		video *model.AggregatedVideo
+		score int
+	}
+	ranked := make([]rankedVideo, len(order))
+	for i, key := range order {
+		video := groupMap[key]
+		title := strings.ToLower(video.Title)
+		score := len(video.Sources) * 10
 		if title == cleanKw {
 			score += 2000
 		} else if strings.HasPrefix(title, cleanKw) {
@@ -218,18 +154,18 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 			score += 500
 		}
 		// Penalty for long noisy titles that dilute keyword relevance
-		diff := len([]rune(title)) - len([]rune(cleanKw))
+		diff := utf8.RuneCountInString(title) - keywordLength
 		if diff > 0 {
 			score -= min(200, diff*5)
 		}
-		return score
+		ranked[i] = rankedVideo{video, score}
 	}
-
-	sort.SliceStable(results, func(i, j int) bool {
-		titleI := strings.ToLower(strings.TrimSpace(results[i].Title))
-		titleJ := strings.ToLower(strings.TrimSpace(results[j].Title))
-		return calcScore(titleI, len(results[i].Sources)) > calcScore(titleJ, len(results[j].Sources))
-	})
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
+	results := make([]model.AggregatedVideo, len(ranked))
+	for i, item := range ranked {
+		sortSourcesByQuality(item.video.Sources)
+		results[i] = *item.video
+	}
 
 	if fetchCtx.Err() != nil {
 		// The global deadline (or the client going away) cut the fan-out short, so this
@@ -250,4 +186,40 @@ func (a *Aggregator) searchStream(ctx context.Context, keyword string, page int,
 	a.setCache(cacheKey, results)
 
 	return results, nil
+}
+
+type searchResult struct {
+	source model.Source
+	items  []model.CMSVodItem
+	ok     bool
+}
+
+func (a *Aggregator) fetchSearchSource(fetchCtx context.Context, s model.Source, keyword string, page int) searchResult {
+	// Adaptive Crawl Timeout based on historically tested source latency:
+	// 1. Highly responsive sources (LatencyMs <= 600ms): 2.2s timeout
+	// 2. Medium responsiveness (LatencyMs <= 1800ms): 3.2s timeout
+	// 3. High latency or untested sources: 3.8s timeout
+	timeout := 3800 * time.Millisecond
+	if s.LatencyMs > 0 && s.LatencyMs <= 600 {
+		timeout = 2200 * time.Millisecond
+	} else if s.LatencyMs > 600 && s.LatencyMs <= 1800 {
+		timeout = 3200 * time.Millisecond
+	}
+
+	singleCtx, singleCancel := context.WithTimeout(fetchCtx, timeout)
+	defer singleCancel()
+
+	items, err := a.searchSingleSource(singleCtx, s, keyword, page)
+	if err != nil {
+		// Only blame the source when the source itself ran out of time. If the
+		// parent context is done, the client disconnected or the global deadline
+		// expired; counting those as failures used to trip the circuit breaker
+		// for completely healthy sources after three abandoned searches.
+		if fetchCtx.Err() == nil {
+			a.recordSourceFailure(s)
+		}
+		return searchResult{source: s}
+	}
+	a.recordSourceSuccess(s)
+	return searchResult{source: s, items: items, ok: true}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -14,6 +15,54 @@ func (s *DB) SourceRevision() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.sourceRevision
+}
+
+// ListSearchSources reads only the fields needed for search. An explicit list
+// keeps the caller's priority, while automatic selection prefers fast sources.
+func (s *DB) ListSearchSources(ids []string) ([]model.Source, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	query := "SELECT id, name, api_url, COALESCE(latency_ms, -1) FROM sources WHERE enabled = 1"
+	args := make([]any, len(ids))
+	if len(ids) > 0 {
+		query += " AND id IN (" + strings.Repeat("?,", len(ids)-1) + "?)"
+		for i, id := range ids {
+			args[i] = id
+		}
+	} else {
+		query += " ORDER BY CASE WHEN latency_ms > 0 THEN 0 WHEN last_check_at IS NULL THEN 1 ELSE 2 END," +
+			" CASE WHEN latency_ms > 0 THEN latency_ms END, COALESCE(total_resources, 0) DESC, id"
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.Source
+	byID := make(map[string]model.Source, len(ids))
+	for rows.Next() {
+		src := model.Source{Enabled: true}
+		if err := rows.Scan(&src.ID, &src.Name, &src.API, &src.LatencyMs); err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			list = append(list, src)
+		} else {
+			byID[src.ID] = src
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if src, ok := byID[id]; ok {
+			list = append(list, src)
+			delete(byID, id)
+		}
+	}
+	return list, nil
 }
 
 func (s *DB) GetAllSources(onlyEnabled bool) ([]model.Source, error) {

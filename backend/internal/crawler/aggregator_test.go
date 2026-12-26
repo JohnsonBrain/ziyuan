@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -502,5 +504,104 @@ func TestSingleFlight_PanicRecovery(t *testing.T) {
 	}
 	if val != "recovered" {
 		t.Errorf("expected val 'recovered', got %v", val)
+	}
+}
+
+func TestSearchStartsFastSourcesFirstAndStopsQueueOnCancel(t *testing.T) {
+	db, err := storage.InitDB(filepath.Join(t.TempDir(), "queue.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const count = searchWorkers + 5
+	for i := count; i > 0; i-- {
+		id := fmt.Sprint(i)
+		if err := db.AddSource(model.Source{ID: id, API: "https://example.org/" + id, Enabled: true, LatencyMs: int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agg := NewAggregator(db)
+	started := make(chan string, count)
+	agg.client.Transport = mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		started <- r.URL.Path
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := agg.SearchSourcesStream(ctx, "test", 1, nil, nil)
+		done <- err
+	}()
+	seen := map[string]bool{}
+	deadline := time.After(5 * time.Second)
+	for range searchWorkers {
+		select {
+		case path := <-started:
+			seen[path] = true
+		case <-deadline:
+			t.Fatal("workers did not start")
+		}
+	}
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("cancel: %v", err)
+	}
+	for i := 1; i <= searchWorkers; i++ {
+		if !seen[fmt.Sprintf("/%d", i)] {
+			t.Errorf("source %d skipped in first wave", i)
+		}
+	}
+	if len(started) != 0 || len(agg.breakers) != 0 {
+		t.Fatal("cancellation started queued sources or counted as a failure")
+	}
+}
+
+func TestStreamDeduplicatesBatchAndPreservesRankedSources(t *testing.T) {
+	db, err := storage.InitDB(filepath.Join(t.TempDir(), "stream.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, name := range []string{"slow", "fast"} {
+		if err := db.AddSource(model.Source{ID: name, Name: name, API: "https://example.org/" + name, Enabled: true, LatencyMs: int64(900 - i*800)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agg := NewAggregator(db)
+	release := make(chan struct{})
+	agg.client.Transport = mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/fast" {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		body := `{"code":1,"list":[{"vod_id":1,"vod_name":"三体前传"},{"vod_id":2,"vod_name":"三体"},{"vod_id":2,"vod_name":"三体 4K","vod_remarks":"全集","vod_pic":"poster"}]}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	var batches []StreamBatchEvent
+	results, err := agg.SearchSourcesStream(t.Context(), "三体", 1, nil, func(ev StreamBatchEvent) {
+		batches = append(batches, ev)
+		if len(batches) == 1 {
+			close(release)
+		}
+	})
+	if err != nil || len(results) != 2 || len(batches) != 2 || len(batches[0].Items) != 2 || len(batches[1].Items) != 2 {
+		t.Fatalf("batches: %+v, results: %+v, err: %v", batches, results, err)
+	}
+	first := batches[0].Items[1]
+	if first.Title != "三体" || first.Poster != "poster" || len(first.Sources) != 1 || first.Sources[0].SourceID != "slow" || first.Sources[0].VodRemarks != "全集" {
+		t.Fatalf("incomplete or mutated first batch: %+v", first)
+	}
+	if results[0].Title != "三体" || len(results[0].Sources) != 2 || results[0].Sources[0].SourceID != "fast" || !reflect.DeepEqual(batches[1].Items[1], results[0]) {
+		t.Fatalf("wrong final ranking: %+v", results)
+	}
+	var cached StreamBatchEvent
+	_, err = agg.SearchSourcesStream(t.Context(), "三体", 1, nil, func(ev StreamBatchEvent) { cached = ev })
+	if err != nil || !reflect.DeepEqual(cached.Items, results) {
+		t.Fatalf("cache mismatch: %+v, %v", cached, err)
 	}
 }

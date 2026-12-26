@@ -127,7 +127,7 @@ export const api = {
       sourceIds?: string[];
       signal?: AbortSignal;
       onBatch: (event: { source: string; finishedSources: number; totalSources: number; items: AggregatedVideo[] }) => void;
-      onDone?: (data: { total: number; keyword: string }) => void;
+      onDone?: (data: { total: number; keyword: string; orderedTitles?: string[] }) => void;
       onError?: (err: Error) => void;
     }
   ): Promise<void> {

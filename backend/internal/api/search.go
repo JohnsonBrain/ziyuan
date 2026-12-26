@@ -22,8 +22,7 @@ func NewSearchHandler(agg *crawler.Aggregator) *SearchHandler {
 	return &SearchHandler{aggregator: agg}
 }
 
-// maxSearchSources bounds the ?sources= fan-out. Every id costs a database lookup and an
-// outbound request, so an unbounded list let one request amplify into thousands of queries.
+// maxSearchSources bounds the ?sources= fan-out. Each selected source costs an outbound request.
 const maxSearchSources = 60
 
 // parseSourceIDs normalizes the comma-separated ?sources= parameter: it drops empty and
@@ -33,10 +32,9 @@ func parseSourceIDs(raw string) []string {
 	if raw == "" {
 		return nil
 	}
-	parts := strings.Split(raw, ",")
-	ids := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
-	for _, part := range parts {
+	var ids []string
+	seen := make(map[string]struct{})
+	for part := range strings.SplitSeq(raw, ",") {
 		id := strings.TrimSpace(part)
 		if id == "" {
 			continue
@@ -52,6 +50,7 @@ func parseSourceIDs(raw string) []string {
 	}
 	return ids
 }
+
 func (h *SearchHandler) Search(c *gin.Context) {
 	wd := strings.TrimSpace(c.Query("wd"))
 	if wd == "" {
@@ -159,7 +158,13 @@ func (h *SearchHandler) SearchStream(c *gin.Context) {
 		return
 	}
 
-	doneData, _ := json.Marshal(gin.H{"total": len(results), "keyword": wd})
+	// Batches arrive in completion order. Send just the final title order,
+	// without retransmitting posters, descriptions and source lists.
+	titles := make([]string, len(results))
+	for i, result := range results {
+		titles[i] = result.Title
+	}
+	doneData, _ := json.Marshal(gin.H{"total": len(results), "keyword": wd, "orderedTitles": titles})
 	_, _ = fmt.Fprintf(c.Writer, "event: done\ndata: %s\n\n", doneData)
 	flusher.Flush()
 }
