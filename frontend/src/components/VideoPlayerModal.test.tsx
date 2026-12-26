@@ -64,28 +64,9 @@ vi.mock('./Toast', () => ({
   useToast: () => ({ info: vi.fn(), success: vi.fn(), error: vi.fn() }),
 }));
 
+import { createMemoryStorage } from '../test/memoryStorage';
+import { watchProgressKey } from '../utils/watchProgress';
 import { VideoPlayerModal } from './VideoPlayerModal';
-
-// jsdom in this project has no localStorage; provide an in-memory stand-in.
-function createMemoryStorage(): Storage {
-  const data = new Map<string, string>();
-  return {
-    getItem: (key) => (data.has(key) ? data.get(key)! : null),
-    setItem: (key, value) => {
-      data.set(key, String(value));
-    },
-    removeItem: (key) => {
-      data.delete(key);
-    },
-    clear: () => {
-      data.clear();
-    },
-    key: (index) => Array.from(data.keys())[index] ?? null,
-    get length() {
-      return data.size;
-    },
-  } as Storage;
-}
 
 const memoryStorage = createMemoryStorage();
 const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({}) }));
@@ -124,6 +105,8 @@ describe('VideoPlayerModal interactions', () => {
   beforeEach(() => {
     hlsMock.instances.length = 0;
     memoryStorage.clear();
+    memoryStorage.setItem('zy_auth_user', JSON.stringify({ id: 'alice' }));
+    memoryStorage.setItem('zy_auth_token', 'alice-token');
     vi.stubGlobal('localStorage', memoryStorage);
     vi.stubGlobal('fetch', fetchMock);
     Object.defineProperty(HTMLMediaElement.prototype, 'play', {
@@ -156,7 +139,7 @@ describe('VideoPlayerModal interactions', () => {
 
   it('initializes HLS for the current episode and closes on Escape', async () => {
     const onClose = vi.fn();
-    render(<VideoPlayerModal detail={detail} onClose={onClose} />);
+    render(<VideoPlayerModal userId="alice" detail={detail} onClose={onClose} />);
 
     await waitFor(() => expect(hlsMock.instances.length).toBe(1));
     expect(hlsMock.instances[0].lastSource).toBe('https://cdn.example.com/t/1.m3u8');
@@ -166,7 +149,7 @@ describe('VideoPlayerModal interactions', () => {
   });
 
   it('toggles playback with Space and mute with M', async () => {
-    render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
     await waitFor(() => expect(hlsMock.instances.length).toBe(1));
     const video = getVideo(document.body);
 
@@ -180,7 +163,7 @@ describe('VideoPlayerModal interactions', () => {
   });
 
   it('advances to the next episode with N', async () => {
-    render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
     await waitFor(() => expect(hlsMock.instances.length).toBe(1));
 
     fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
@@ -204,24 +187,63 @@ describe('VideoPlayerModal interactions', () => {
     expect(view.queryByTitle('第39集')).toBeNull();
   });
 
-  it('flushes the old episode before HLS clears its position', () => {
+  it('resumes guests locally without reading another account or sending cloud requests', async () => {
+    memoryStorage.clear();
+    memoryStorage.setItem('zy_prog_v1_第1集', '56');
+    memoryStorage.setItem(watchProgressKey('alice', detail.vodName, '第1集'), '84');
+    const key = watchProgressKey(undefined, detail.vodName, '第1集');
+    memoryStorage.setItem(key, '18');
     const view = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    await act(async () => hlsMock.instances[0].handlers.get('manifest_parsed')?.forEach(fn => fn()));
+    const video = getVideo(view.container);
+    expect(video.currentTime).toBe(18);
+    video.currentTime = 37;
+    fireEvent.timeUpdate(video);
+    view.unmount();
+    expect(memoryStorage.getItem(key)).toBe('37');
+    expect(apiMock.getVideoWatchHistory).not.toHaveBeenCalled();
+    expect(apiMock.saveWatchHistory).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps an existing guest resume point after upgrading progress storage keys', async () => {
+    memoryStorage.clear();
+    memoryStorage.setItem('zy_prog_title_测试剧_第1集', '56');
+    const view = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    await act(async () => hlsMock.instances[0].handlers.get('manifest_parsed')?.forEach(fn => fn()));
+    expect(getVideo(view.container).currentTime).toBe(56);
+    expect(apiMock.getVideoWatchHistory).not.toHaveBeenCalled();
+  });
+
+  it('does not submit the old position under a replacement account during cleanup', () => {
+    const view = render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
+    getVideo(view.container).currentTime = 37;
+    memoryStorage.setItem('zy_auth_user', JSON.stringify({ id: 'bob' }));
+    memoryStorage.setItem('zy_auth_token', 'bob-token');
+    view.unmount();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(memoryStorage.getItem(watchProgressKey('alice', detail.vodName, '第1集'))).toBe('37');
+    expect(memoryStorage.getItem(watchProgressKey('bob', detail.vodName, '第1集'))).toBeNull();
+  });
+
+  it('flushes the old episode before HLS clears its position', () => {
+    const view = render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
     const video = getVideo(view.container);
     video.currentTime = 41;
     hlsMock.instances[0].destroy = () => { video.currentTime = 0; };
     fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
-    expect(memoryStorage.getItem('zy_prog_v1_第1集')).toBe('41');
-    expect(memoryStorage.getItem('zy_prog_v1_第2集')).toBeNull();
+    expect(memoryStorage.getItem(watchProgressKey('alice', detail.vodName, '第1集'))).toBe('41');
+    expect(memoryStorage.getItem(watchProgressKey('alice', detail.vodName, '第2集'))).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith('/api/history', expect.objectContaining({
       body: expect.stringContaining('"episodeName":"第1集"'),
     }));
   });
 
   it('saves the final position before the player is removed', () => {
-    const view = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    const view = render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
     getVideo(view.container).currentTime = 47;
     view.unmount();
-    expect(memoryStorage.getItem('zy_prog_v1_第1集')).toBe('47');
+    expect(memoryStorage.getItem(watchProgressKey('alice', detail.vodName, '第1集'))).toBe('47');
     expect(fetchMock).toHaveBeenCalledWith('/api/history', expect.objectContaining({
       body: expect.stringContaining('"progressSeconds":47'),
     }));
@@ -232,7 +254,7 @@ describe('VideoPlayerModal interactions', () => {
     const first = new Promise<HistoryEntry[]>((resolve) => { finishFirst = resolve; });
     apiMock.getVideoWatchHistory.mockReturnValueOnce(first)
       .mockResolvedValueOnce([{ episodeName: '第2集', progressSeconds: 31 }]);
-    const { container } = render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    const { container } = render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
     const manifestParsed = (index: number) => {
       hlsMock.instances[index].handlers.get('manifest_parsed')?.forEach((handler) => handler());
     };
@@ -245,7 +267,7 @@ describe('VideoPlayerModal interactions', () => {
   });
 
   it('persists progress on pagehide using a keepalive beacon', async () => {
-    render(<VideoPlayerModal detail={detail} onClose={vi.fn()} />);
+    render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()} />);
     await waitFor(() => expect(hlsMock.instances.length).toBe(1));
 
     const video = getVideo(document.body);
@@ -253,7 +275,7 @@ describe('VideoPlayerModal interactions', () => {
 
     window.dispatchEvent(new Event('pagehide'));
 
-    expect(memoryStorage.getItem('zy_prog_v1_第1集')).toBe('42');
+    expect(memoryStorage.getItem(watchProgressKey('alice', detail.vodName, '第1集'))).toBe('42');
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/history',
       expect.objectContaining({ method: 'POST', keepalive: true })

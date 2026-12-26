@@ -109,7 +109,7 @@ func TestWatchHistory_CRUD(t *testing.T) {
 	}
 
 	// Verify updated progress
-	hist, err := db.GetVideoWatchHistory(user.ID, "三体")
+	hist, err := db.GetVideoWatchHistory(user.ID, "三体", "")
 	if err != nil || len(hist) != 1 || hist[0].ProgressSeconds != 890.0 {
 		t.Fatalf("expected updated progress to 890.0, got: %+v, err: %v", hist, err)
 	}
@@ -300,6 +300,20 @@ func TestWatchHistory_DeduplicationAndCleanup(t *testing.T) {
 	}
 	if len(resDrama.Data) != 2 {
 		t.Fatalf("expected 2 episodes preserved for '三体', got %d", len(resDrama.Data))
+	}
+
+	for episode, want := range map[string]string{"第01集": "第01集", "EP02": "第02集", "第三集": "", "花絮": ""} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/api/history/item?title=三体&episode="+episode, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		router.ServeHTTP(w, r)
+		var result struct{ Data []model.WatchHistory }
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK || result.Data == nil {
+			t.Fatalf("episode %s: %d %s", episode, w.Code, w.Body.String())
+		}
+		if want == "" && len(result.Data) != 0 || want != "" && (len(result.Data) != 1 || result.Data[0].EpisodeName != want) {
+			t.Fatalf("episode %s: got %+v, want %q", episode, result.Data, want)
+		}
 	}
 
 	// 6. Delete "三体" using the card's ID

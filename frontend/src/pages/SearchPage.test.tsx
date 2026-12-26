@@ -4,11 +4,17 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
 import type { AggregatedVideo } from '../types';
 import { SearchPage } from './SearchPage';
+import { watchProgressKey } from '../utils/watchProgress';
+import { createMemoryStorage } from '../test/memoryStorage';
 
 vi.mock('../services/api', () => ({
-  api: { searchVideos: vi.fn(), searchVideosStream: vi.fn() },
+  api: {
+    searchVideos: vi.fn(), searchVideosStream: vi.fn(), getVideoDetail: vi.fn(),
+    getWatchHistory: vi.fn(), deleteWatchHistory: vi.fn(), clearWatchHistory: vi.fn(),
+  },
 }));
-vi.mock('../context/AuthContext', () => ({ useAuth: () => ({ user: null }) }));
+const auth = vi.hoisted(() => ({ user: null as { id: string } | null }));
+vi.mock('../context/AuthContext', () => ({ useAuth: () => auth }));
 vi.mock('../components/Toast', () => {
   const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn() };
   return { useToast: () => toast };
@@ -20,6 +26,68 @@ afterEach(() => {
   window.history.replaceState(null, '', '/');
   window.sessionStorage?.clear();
   window.localStorage?.clear();
+  vi.unstubAllGlobals();
+  auth.user = null;
+});
+
+function signIn(id: string) {
+  auth.user = { id };
+  localStorage.setItem('zy_auth_user', JSON.stringify(auth.user));
+  localStorage.setItem('zy_auth_token', id + '-token');
+}
+
+async function openHistory() {
+  vi.stubGlobal('localStorage', createMemoryStorage());
+  signIn('alice');
+  vi.mocked(api.getWatchHistory).mockResolvedValue(['Show', 'show'].map(videoTitle => ({
+    id: videoTitle, userId: 'alice', videoTitle, episodeName: '第1集', sourceName: '测试源',
+    progressSeconds: 37, durationSeconds: 80, updatedAt: new Date().toISOString(),
+  })));
+  const view = render(<SearchPage onGoToDownloads={vi.fn()} />);
+  fireEvent.click(await screen.findByText('观看历史 (2)'));
+  await screen.findByTitle('Show');
+  return view;
+}
+
+it('removes only the selected title after successful deletion and scopes clearing to its owner', async () => {
+  await openHistory();
+  const keys = [watchProgressKey('alice', 'Show', '1'), watchProgressKey('alice', 'Show', '2'),
+    watchProgressKey('alice', 'show', '1'), watchProgressKey('bob', 'Show', '1')];
+  keys.forEach(key => localStorage.setItem(key, '37'));
+  const positions = () => keys.map(key => localStorage.getItem(key));
+  const remove = () => fireEvent.click(screen.getAllByTitle('删除此条记录')[0]);
+  vi.mocked(api.deleteWatchHistory).mockRejectedValueOnce(new Error('offline'));
+  await act(async () => { remove(); });
+  expect(positions()).toEqual(['37', '37', '37', '37']);
+  await act(async () => { remove(); });
+  expect(screen.queryByTitle('Show')).toBeNull();
+  expect(screen.getByTitle('show')).toBeTruthy();
+  expect(positions()).toEqual([null, null, '37', '37']);
+  fireEvent.click(screen.getByText('清空所有历史'));
+  await act(async () => { fireEvent.click(screen.getByText('清空记录')); });
+  expect(api.clearWatchHistory).toHaveBeenCalledTimes(1);
+  expect(positions()).toEqual([null, null, null, '37']);
+});
+
+it('drops an open clear confirmation when the account changes', async () => {
+  const view = await openHistory();
+  fireEvent.click(screen.getByText('清空所有历史'));
+  expect(screen.getByText('清空记录')).toBeTruthy();
+  signIn('bob');
+  vi.mocked(api.getWatchHistory).mockResolvedValue([]);
+  await act(async () => { view.rerender(<SearchPage onGoToDownloads={vi.fn()} />); });
+  expect(screen.queryByText('清空记录')).toBeNull();
+  fireEvent.keyDown(window, { key: 'Enter' });
+  expect(api.clearWatchHistory).not.toHaveBeenCalled();
+});
+
+it('does not play the first unrelated search result for a history item', async () => {
+  await openHistory();
+  vi.mocked(api.searchVideos).mockResolvedValue({ total: 1, results: [video('Unrelated title')] });
+  await act(async () => { fireEvent.click(screen.getByTitle('Show')); });
+  expect(api.searchVideos).toHaveBeenCalledWith('Show', 1);
+  expect(api.getVideoDetail).not.toHaveBeenCalled();
+  expect(screen.queryByTestId('player')).toBeNull();
 });
 
 function video(title: string, remarks = ''): AggregatedVideo {

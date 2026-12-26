@@ -68,7 +68,8 @@ func (h *HistoryHandler) GetVideoHistory(c *gin.Context) {
 		return
 	}
 
-	history, err := h.db.GetVideoWatchHistory(currentUser.ID, title)
+	episode := strings.TrimSpace(c.Query("episode"))
+	history, err := h.db.GetVideoWatchHistory(currentUser.ID, title, episode)
 	if err != nil {
 		internalError(c, "获取剧集观看历史", err)
 		return

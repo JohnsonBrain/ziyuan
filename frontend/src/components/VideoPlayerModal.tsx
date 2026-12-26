@@ -43,6 +43,7 @@ import { useToast } from './Toast';
 import { deduplicateSources } from '../utils/source';
 import { formatTime } from '../utils/format';
 import { parseEpisodeNum } from '../utils/episode';
+import { isCurrentViewer, legacyGuestProgressKeys, watchProgressKey } from '../utils/watchProgress';
 import { api } from '../services/api';
 import { PlayerHeader } from './player/PlayerHeader';
 import { EpisodeDrawer } from './player/EpisodeDrawer';
@@ -52,6 +53,7 @@ import { usePlayerProgressPersistence } from './player/usePlayerProgressPersiste
 
 interface VideoPlayerModalProps {
   detail: VideoDetail;
+  userId?: string;
   initialEpisode?: Episode;
   allSources?: AggregatedSource[];
   onSwitchSource?: (source: AggregatedSource) => Promise<void>;
@@ -72,6 +74,7 @@ const ASPECT_RATIO_OPTIONS: { id: AspectRatioMode; label: string; title: string;
 
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   detail,
+  userId,
   initialEpisode,
   allSources,
   onSwitchSource,
@@ -815,7 +818,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const lastCloudSyncRef = useRef<number>(0);
 
   const syncWatchHistoryToCloud = (currentTime: number, duration: number, isBeacon = false) => {
-    if (currentTime <= 5) return;
+    if (currentTime <= 5 || !isCurrentViewer(userId)) return;
     const payload = {
       videoTitle: detail.vodName,
       episodeName: currentEp.name,
@@ -1121,7 +1124,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   // Storage key for resume
-  const progressKey = `zy_prog_${detail.vodId}_${currentEp.name}`;
+  const progressKey = watchProgressKey(userId, detail.vodName, currentEp.name);
 
   // Apply volume to video element
   useEffect(() => {
@@ -1169,15 +1172,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         savedSec = pendingResumeTimeRef.current;
         pendingResumeTimeRef.current = 0;
       } else {
-        const titleProgressKey = `zy_prog_title_${detail.vodName.trim()}_${currentEp.name}`;
         try {
-          const saved = localStorage.getItem(titleProgressKey) || localStorage.getItem(progressKey);
-          if (saved) savedSec = parseFloat(saved);
+          let saved = localStorage.getItem(progressKey);
+          if (!userId && !saved) {
+            saved = legacyGuestProgressKeys(detail.vodId, detail.vodName, currentEp.name)
+              .map(key => localStorage.getItem(key))
+              .find(value => value !== null) ?? null;
+          }
+          if (saved) {
+            const seconds = Number(saved);
+            if (Number.isFinite(seconds)) savedSec = seconds;
+          }
         } catch (_) {}
 
-        // Check cloud watch history for cross-device sync
         try {
-          const cloudHist = await api.getVideoWatchHistory(detail.vodName, historyRequest.signal);
+          const cloudHist = isCurrentViewer(userId)
+            ? await api.getVideoWatchHistory(detail.vodName, currentEp.name, historyRequest.signal)
+            : [];
           const currentEpNum = parseEpisodeNum(currentEp.name);
           let matched = cloudHist.find((h) => h.episodeName.trim() === currentEp.name.trim());
           if (!matched && currentEpNum !== null) {
@@ -1424,7 +1435,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     // adding them here would tear down and re-create the HLS session whenever the user nudges
     // the volume. Later changes are handled by their dedicated effects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentEpIdx, currentPlaylistIdx, currentEp?.url, progressKey, detail.vodName, detail.sourceId, streamReloadKey, videoEpoch]);
+  }, [currentEpIdx, currentPlaylistIdx, currentEp?.url, progressKey, detail.vodName, detail.sourceId, userId, streamReloadKey, videoEpoch]);
 
   useEffect(() => {
     // The <video> element is recreated when videoEpoch changes (see key={videoEpoch}),
@@ -1568,7 +1579,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       lastSavedTimeRef.current = curTime;
       try {
         localStorage.setItem(progressKey, String(curTime));
-        localStorage.setItem(`zy_prog_title_${detail.vodName.trim()}_${currentEp.name}`, String(curTime));
       } catch (_) {}
 
       // Debounced cloud sync every 15 seconds
@@ -1582,7 +1592,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const { flushSaveTime } = usePlayerProgressPersistence({
     videoRef,
     progressKey,
-    titleProgressKey: `zy_prog_title_${detail.vodName.trim()}_${currentEp.name}`,
     syncWatchHistoryToCloud,
   });
 

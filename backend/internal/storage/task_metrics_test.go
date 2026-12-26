@@ -186,14 +186,18 @@ func TestWatchHistoryUpdateReturnsStoredID(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	original := model.WatchHistory{UserID: "viewer", VideoTitle: "show", EpisodeName: "first"}
+	original := model.WatchHistory{UserID: "viewer", VideoTitle: "show", EpisodeName: "first", Poster: "poster.jpg"}
 	update := original
 	update.ProgressSeconds = 20
+	update.Poster = ""
 	if err := db.SaveWatchHistory(&original); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SaveWatchHistory(&update); err != nil || update.ID != original.ID {
 		t.Fatalf("updated ID = %q, want %q, err = %v", update.ID, original.ID, err)
+	}
+	if update.Poster != "poster.jpg" {
+		t.Fatalf("updated poster = %q, want poster.jpg", update.Poster)
 	}
 	if ok, err := db.DeleteWatchHistory(update.UserID, update.ID); err != nil || !ok {
 		t.Fatalf("delete after update failed: %v", err)

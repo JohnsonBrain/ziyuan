@@ -32,6 +32,7 @@ import { api } from '../services/api';
 import { VideoCard } from '../components/VideoCard';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
+import { clearWatchProgress, isCurrentViewer } from '../utils/watchProgress';
 import { deduplicateSources } from '../utils/source';
 import { filterAndSortResults, mergeSearchResults } from '../utils/searchResults';
 import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
@@ -292,6 +293,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   const [watchHistoryList, setWatchHistoryList] = useState<WatchHistory[]>([]);
   const [watchHistoryLoading, setWatchHistoryLoading] = useState(false);
   const historyRequest = useRef(0);
+  const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
+  const [clearingHistory, setClearingHistory] = useState(false);
 
   const fetchWatchHistory = useCallback(async () => {
     const request = ++historyRequest.current;
@@ -313,6 +316,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
   useEffect(() => {
     setWatchHistoryList([]);
+    setShowClearHistoryConfirm(false);
+    setClearingHistory(false);
     void fetchWatchHistory();
   }, [fetchWatchHistory]);
 
@@ -320,21 +325,17 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     setExistingTasks(downloadTasks ?? []);
   }, [downloadTasks, user?.id]);
 
-  const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
-  const [clearingHistory, setClearingHistory] = useState(false);
-
   const handleDeleteWatchHistory = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const item = watchHistoryList.find(entry => entry.id === id);
+    if (!item || item.userId !== user?.id || !isCurrentViewer(item.userId)) return;
     try {
       await api.deleteWatchHistory(id);
-      if (userRef.current?.id !== user?.id) return;
+      clearWatchProgress(item.userId, item.videoTitle);
+      if (userRef.current?.id !== item.userId) return;
       historyRequest.current++;
       setWatchHistoryLoading(false);
-      const targetItem = watchHistoryList.find((item) => item.id === id);
-      const targetTitle = targetItem ? targetItem.videoTitle.trim().toLowerCase() : '';
-      setWatchHistoryList((prev) =>
-        prev.filter((item) => item.id !== id && (!targetTitle || item.videoTitle.trim().toLowerCase() !== targetTitle))
-      );
+      setWatchHistoryList(prev => prev.filter(entry => entry.videoTitle !== item.videoTitle));
       info('已删除该部影视观看历史');
     } catch (err) {
       error(`删除失败: ${getErrorMessage(err) || err}`);
@@ -346,9 +347,11 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   };
 
   const handleConfirmClearWatchHistory = async () => {
+    if (!user || !isCurrentViewer(user.id)) return;
     setClearingHistory(true);
     try {
       await api.clearWatchHistory();
+      clearWatchProgress(user.id);
       if (userRef.current?.id !== user?.id) return;
       historyRequest.current++;
       setWatchHistoryLoading(false);
@@ -358,11 +361,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     } catch (err) {
       error(`清空失败: ${getErrorMessage(err) || err}`);
     } finally {
-      setClearingHistory(false);
+      if (userRef.current?.id === user.id) setClearingHistory(false);
     }
   };
 
   const handlePlayFromHistory = async (item: WatchHistory) => {
+    if (item.userId !== userRef.current?.id || !isCurrentViewer(item.userId)) return;
     setDetailLoading(true);
     try {
       let targetVideo =
@@ -371,9 +375,10 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
       if (!targetVideo) {
         const searchRes = await api.searchVideos(item.videoTitle, 1);
-        const found =
-          (searchRes.results || []).find((v) => v.title === item.videoTitle) ||
-          (searchRes.results || [])[0];
+        const normalizedTitle = item.videoTitle.trim().toLocaleLowerCase();
+        const found = (searchRes.results || []).find(
+          video => video.title.trim().toLocaleLowerCase() === normalizedTitle
+        );
         if (found) {
           targetVideo = {
             ...found,
@@ -386,6 +391,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
         error(`未能找到《${item.videoTitle}》的可用在线播放线路`);
         return;
       }
+      if (userRef.current?.id !== item.userId || !isCurrentViewer(item.userId)) return;
 
       setActiveVideo(targetVideo);
       const detail = await fetchVideoDetailWithFallback(targetVideo);
@@ -1609,6 +1615,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
           }
         >
           <VideoPlayerModal
+            key={user?.id}
+            userId={user?.id}
             detail={playingDetail}
             initialEpisode={playingInitialEp}
             allSources={activeVideo?.sources}
@@ -1654,7 +1662,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
       <ConfirmModal
         isOpen={showClearHistoryConfirm}
         title="清空观看历史"
-        message="确定要清空全部影视观看历史记录吗？此操作将移除所有已记录的播放进度，无法撤销。"
+        message="确定要清空观看历史吗？将删除当前账号的云端记录和此浏览器中的播放进度，无法撤销。"
         confirmText="清空记录"
         type="danger"
         loading={clearingHistory}

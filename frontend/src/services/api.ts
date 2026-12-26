@@ -532,10 +532,10 @@ export const api = {
     return (await request<WatchHistory[]>(`/history?limit=${limit}`, {}, '获取观看历史失败')) || [];
   },
 
-  async getVideoWatchHistory(title: string, signal?: AbortSignal): Promise<WatchHistory[]> {
-    return (
-      (await request<WatchHistory[]>(`/history/item?title=${encodeURIComponent(title)}`, { signal }, '获取剧集播放进度失败')) || []
-    );
+  async getVideoWatchHistory(title: string, episode?: string, signal?: AbortSignal): Promise<WatchHistory[]> {
+    const params = new URLSearchParams({ title });
+    if (episode) params.set('episode', episode);
+    return (await request<WatchHistory[]>('/history/item?' + params, { signal }, '获取剧集播放进度失败')) || [];
   },
 
   async saveWatchHistory(item: {

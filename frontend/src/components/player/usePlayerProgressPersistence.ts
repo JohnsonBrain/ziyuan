@@ -3,7 +3,6 @@ import { useLayoutEffect, useRef } from 'react';
 export interface UsePlayerProgressPersistenceOptions {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   progressKey: string;
-  titleProgressKey: string;
   syncWatchHistoryToCloud: (currentTime: number, duration: number, isBeacon?: boolean) => void;
 }
 
@@ -14,7 +13,7 @@ export interface UsePlayerProgressPersistenceOptions {
 export function usePlayerProgressPersistence(
   options: UsePlayerProgressPersistenceOptions
 ): { flushSaveTime: (isBeacon?: boolean) => void } {
-  const { videoRef, progressKey, titleProgressKey, syncWatchHistoryToCloud } = options;
+  const { videoRef, progressKey, syncWatchHistoryToCloud } = options;
 
   const flushSaveTime = (isBeacon = false) => {
     const video = videoRef.current;
@@ -22,7 +21,6 @@ export function usePlayerProgressPersistence(
     const position = video.currentTime;
     try {
       localStorage.setItem(progressKey, String(position));
-      localStorage.setItem(titleProgressKey, String(position));
     } catch (_) {}
     syncWatchHistoryToCloud(position, video.duration || 0, isBeacon);
   };
@@ -52,7 +50,7 @@ export function usePlayerProgressPersistence(
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       handleUnload();
     };
-  }, [videoRef, progressKey, titleProgressKey]);
+  }, [videoRef, progressKey]);
 
   return { flushSaveTime };
 }

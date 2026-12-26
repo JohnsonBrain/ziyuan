@@ -61,31 +61,17 @@ export const WatchHistorySection: React.FC<WatchHistorySectionProps> = ({
 }) => {
   const [historyKeyword, setHistoryKeyword] = useState<string>('');
 
-  // Deduplicate watch history by videoTitle, keeping the most recent episode record per series/drama
-  const deduplicatedWatchHistory = useMemo(() => {
-    const seen = new Set<string>();
-    const result: WatchHistory[] = [];
-    for (const item of watchHistoryList) {
-      const key = (item.videoTitle || '').trim().toLowerCase();
-      if (!key) continue;
-      if (!seen.has(key)) {
-        seen.add(key);
-        result.push(item);
-      }
-    }
-    return result;
-  }, [watchHistoryList]);
-
+  // The server already groups by exact title, the same key used for deletion.
   const filteredWatchHistory = useMemo(() => {
-    if (!historyKeyword.trim()) return deduplicatedWatchHistory;
+    if (!historyKeyword.trim()) return watchHistoryList;
     const kw = historyKeyword.trim().toLowerCase();
-    return deduplicatedWatchHistory.filter(
+    return watchHistoryList.filter(
       (item) =>
         item.videoTitle.toLowerCase().includes(kw) ||
         item.episodeName.toLowerCase().includes(kw) ||
         (item.sourceName && item.sourceName.toLowerCase().includes(kw))
     );
-  }, [deduplicatedWatchHistory, historyKeyword]);
+  }, [watchHistoryList, historyKeyword]);
 
   const groupedWatchHistory = useMemo(() => {
     const today: WatchHistory[] = [];
@@ -143,7 +129,7 @@ export const WatchHistorySection: React.FC<WatchHistorySectionProps> = ({
     );
   }
 
-  if (deduplicatedWatchHistory.length === 0) {
+  if (watchHistoryList.length === 0) {
     return (
       <div className="py-20 text-center space-y-3 bg-slate-900/40 border border-slate-800/60 rounded-3xl">
         <History className="h-12 w-12 text-slate-600 mx-auto" />
@@ -163,7 +149,7 @@ export const WatchHistorySection: React.FC<WatchHistorySectionProps> = ({
           <History className="h-4 w-4 text-indigo-400 shrink-0" />
           <span className="font-semibold text-white">我的观看历史</span>
           <span className="text-slate-500">
-            （共 {deduplicatedWatchHistory.length} 部影视记录
+            （共 {watchHistoryList.length} 部影视记录
             {historyKeyword.trim() ? ` · 筛选出 ${filteredWatchHistory.length} 部` : ''}）
           </span>
         </div>

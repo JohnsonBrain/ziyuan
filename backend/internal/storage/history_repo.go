@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"time"
 
 	"ziyuan-backend/internal/model"
@@ -33,9 +34,9 @@ func (s *DB) SaveWatchHistory(item *model.WatchHistory) error {
 			duration_seconds = excluded.duration_seconds,
 			poster = CASE WHEN excluded.poster != '' THEN excluded.poster ELSE watch_history.poster END,
 			updated_at = excluded.updated_at
-		RETURNING id`,
+		RETURNING id, poster`,
 		item.ID, item.UserID, item.VideoTitle, item.EpisodeName, item.SourceName, item.ProgressSeconds, item.DurationSeconds, item.Poster, item.UpdatedAt,
-	).Scan(&item.ID)
+	).Scan(&item.ID, &item.Poster)
 	if err != nil {
 		return err
 	}
@@ -92,26 +93,48 @@ func (s *DB) GetWatchHistory(userID string, limit int) ([]*model.WatchHistory, e
 	return list, rows.Err()
 }
 
-// GetVideoWatchHistory retrieves watch history for a specific video
-func (s *DB) GetVideoWatchHistory(userID, videoTitle string) ([]*model.WatchHistory, error) {
+// GetVideoWatchHistory returns an entire title when episode is empty. Otherwise
+// prefer the indexed exact match, then the newest matching number across sources.
+func (s *DB) GetVideoWatchHistory(userID, videoTitle, episode string) ([]*model.WatchHistory, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.Query(`
+	const query = `
 		SELECT id, user_id, video_title, episode_name, source_name, progress_seconds, duration_seconds, poster, updated_at
-		FROM watch_history
-		WHERE user_id = ? AND video_title = ?
-		ORDER BY updated_at DESC`, userID, videoTitle)
+		FROM watch_history WHERE user_id = ? AND video_title = ?`
+	number := -1
+	if episode != "" {
+		var h model.WatchHistory
+		err := s.db.QueryRow(query+" AND episode_name = ?", userID, videoTitle, episode).Scan(
+			&h.ID, &h.UserID, &h.VideoTitle, &h.EpisodeName, &h.SourceName, &h.ProgressSeconds, &h.DurationSeconds, &h.Poster, &h.UpdatedAt)
+		if err == nil {
+			return []*model.WatchHistory{&h}, nil
+		}
+		if err != sql.ErrNoRows {
+			return nil, err
+		}
+		number = extractEpisodeNumber(episode)
+		if number < 0 {
+			return []*model.WatchHistory{}, nil
+		}
+	}
+	rows, err := s.db.Query(query+` ORDER BY updated_at DESC`, userID, videoTitle)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var list []*model.WatchHistory
+	list := make([]*model.WatchHistory, 0)
 	for rows.Next() {
 		var h model.WatchHistory
 		if err := rows.Scan(&h.ID, &h.UserID, &h.VideoTitle, &h.EpisodeName, &h.SourceName, &h.ProgressSeconds, &h.DurationSeconds, &h.Poster, &h.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if number >= 0 {
+			if extractEpisodeNumber(h.EpisodeName) == number {
+				return []*model.WatchHistory{&h}, nil
+			}
+			continue
 		}
 		list = append(list, &h)
 	}

@@ -2453,6 +2453,8 @@ export const DownloadsPage: React.FC = () => {
           }
         >
           <VideoPlayerModal
+            key={user?.id}
+            userId={user?.id}
             detail={playingDetail}
             initialEpisode={playingInitialEp}
             onClose={() => {
