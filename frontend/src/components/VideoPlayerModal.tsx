@@ -56,7 +56,7 @@ interface VideoPlayerModalProps {
   userId?: string;
   initialEpisode?: Episode;
   allSources?: AggregatedSource[];
-  onSwitchSource?: (source: AggregatedSource) => Promise<void>;
+  onSwitchSource?: (source: AggregatedSource) => Promise<boolean>;
   onClose: () => void;
   onDownloadEpisodes?: (episodes: Episode[]) => void;
 }
@@ -1728,7 +1728,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       (source.sourceId === detail.sourceId && String(source.vodId) === String(detail.vodId)) ||
       (source.sourceId === detail.sourceId && (!detail.vodId || !source.vodId)) ||
       (source.sourceName === detail.sourceName && String(source.vodId) === String(detail.vodId));
-    if (!onSwitchSource || isCurrent) return;
+    if (!onSwitchSource || switchingSource || isCurrent) return;
 
     // Seamlessly preserve current episode name & playback timestamp before switching
     const currentEpName = currentEp?.name || '';
@@ -1740,10 +1740,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     setSwitchingSource(true);
     setSwitchingSourceId(source.sourceId);
+    let switched = false;
     try {
-      await onSwitchSource(source);
-      setCurrentPlaylistIdx(0);
+      switched = await onSwitchSource(source);
+      if (switched) {
+        setBufferStallWarning(false);
+        setCurrentPlaylistIdx(0);
+      }
     } finally {
+      if (!switched) {
+        pendingResumeEpNameRef.current = null;
+        pendingResumeTimeRef.current = 0;
+      }
       setSwitchingSource(false);
       setSwitchingSourceId(null);
     }
@@ -1977,13 +1985,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={async () => {
-                  setBufferStallWarning(false);
-                  try {
-                    await onSwitchSource(nextAlternativeSource);
-                    success(`已平滑切换至线路: ${nextAlternativeSource.sourceName}`);
-                  } catch (_) {}
-                }}
+                disabled={switchingSource}
+                onClick={() => handleSwitchSource(nextAlternativeSource)}
                 className="px-3 py-1 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-md transition cursor-pointer shrink-0"
               >
                 一键切源
@@ -2034,18 +2037,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 {nextAlternativeSource && onSwitchSource && (
                   <button
                     disabled={switchingSource}
-                    onClick={async () => {
-                      setError(null);
-                      setSwitchingSource(true);
-                      try {
-                        await onSwitchSource(nextAlternativeSource);
-                        success(`已为您平滑切换至聚合源: ${nextAlternativeSource.sourceName}`);
-                      } catch (err) {
-                        setError('切换聚合源失败，请重试');
-                      } finally {
-                        setSwitchingSource(false);
-                      }
-                    }}
+                    onClick={() => handleSwitchSource(nextAlternativeSource)}
                     className="flex items-center space-x-1.5 text-xs bg-indigo-600 hover:bg-indigo-500 px-4 py-2 rounded-xl font-medium text-white shadow-md shadow-indigo-600/30 transition cursor-pointer"
                   >
                     <Layers className="h-3.5 w-3.5" />

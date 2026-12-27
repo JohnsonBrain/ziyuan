@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
-import type { AggregatedVideo } from '../types';
+import type { AggregatedVideo, VideoDetail } from '../types';
 import { SearchPage } from './SearchPage';
 import { watchProgressKey } from '../utils/watchProgress';
 import { createMemoryStorage } from '../test/memoryStorage';
@@ -12,6 +12,9 @@ vi.mock('../services/api', () => ({
     searchVideos: vi.fn(), searchVideosStream: vi.fn(), getVideoDetail: vi.fn(),
     getWatchHistory: vi.fn(), deleteWatchHistory: vi.fn(), clearWatchHistory: vi.fn(),
   },
+}));
+vi.mock('../components/VideoPlayerModal', () => ({
+  default: ({ detail }: { detail: VideoDetail }) => <div data-testid="player">{detail.vodName}</div>,
 }));
 const auth = vi.hoisted(() => ({ user: null as { id: string } | null }));
 vi.mock('../context/AuthContext', () => ({ useAuth: () => auth }));
@@ -85,7 +88,7 @@ it('does not play the first unrelated search result for a history item', async (
   await openHistory();
   vi.mocked(api.searchVideos).mockResolvedValue({ total: 1, results: [video('Unrelated title')] });
   await act(async () => { fireEvent.click(screen.getByTitle('Show')); });
-  expect(api.searchVideos).toHaveBeenCalledWith('Show', 1);
+  expect(api.searchVideos).toHaveBeenCalledWith('Show', 1, [], expect.any(AbortSignal));
   expect(api.getVideoDetail).not.toHaveBeenCalled();
   expect(screen.queryByTestId('player')).toBeNull();
 });
@@ -210,4 +213,53 @@ it('uses an upgraded stream source even when the source count is unchanged', asy
   vi.mocked(api.searchVideos).mockResolvedValueOnce({ total: 1, results: [refreshed] });
   fireEvent.click(screen.getByText(/抓取采集站第 2 页/));
   expect(await screen.findByTitle(/测试源.*高清.*36ms/)).toBeTruthy();
+});
+
+const playable = {
+  vodName: 'Show', playlists: [{ episodes: [{ name: '01', url: 'movie' }] }],
+} as VideoDetail;
+
+it('cancels a pending history lookup and ignores a late reply', async () => {
+  await openHistory();
+  let finish!: (value: { total: number; results: AggregatedVideo[] }) => void;
+  vi.mocked(api.searchVideos).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(screen.getByTitle('Show'));
+  const signal = vi.mocked(api.searchVideos).mock.calls[0][3];
+  fireEvent.click(screen.getByText('取消加载'));
+  expect(signal?.aborted).toBe(true);
+  await act(async () => finish({ total: 1, results: [video('Show')] }));
+  expect(api.getVideoDetail).not.toHaveBeenCalled();
+  expect(screen.queryByText('取消加载')).toBeNull();
+});
+
+it('aborts history playback when accounts change during the detail request', async () => {
+  const view = await openHistory();
+  vi.mocked(api.searchVideos).mockResolvedValueOnce({ total: 1, results: [video('Show')] });
+  let finish!: (value: VideoDetail) => void;
+  vi.mocked(api.getVideoDetail).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => { fireEvent.click(screen.getByTitle('Show')); });
+  const signal = vi.mocked(api.getVideoDetail).mock.calls[0][2];
+  signIn('bob');
+  await act(async () => { view.rerender(<SearchPage onGoToDownloads={vi.fn()} />); });
+  expect(signal?.aborted).toBe(true);
+  await act(async () => finish(playable));
+  expect(screen.queryByTestId('player')).toBeNull();
+  expect(screen.queryByText('取消加载')).toBeNull();
+});
+
+it('does not try fallback sources or replace the newer player after cancellation', async () => {
+  await openHistory();
+  const first = video('Show');
+  first.sources.push({ ...first.sources[0], sourceId: 'backup', sourceName: '备用源' });
+  vi.mocked(api.searchVideos).mockResolvedValueOnce({ total: 1, results: [first] })
+    .mockResolvedValueOnce({ total: 1, results: [video('show')] });
+  let fail!: (err: Error) => void;
+  vi.mocked(api.getVideoDetail).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+    .mockResolvedValueOnce({ ...playable, vodName: 'new' });
+  await act(async () => { fireEvent.click(screen.getByTitle('Show')); });
+  await act(async () => { fireEvent.click(screen.getByTitle('show')); });
+  expect((await screen.findByTestId('player')).textContent).toBe('new');
+  await act(async () => fail(new Error('late failure')));
+  expect(api.getVideoDetail).toHaveBeenCalledTimes(2);
+  expect(screen.getByTestId('player').textContent).toBe('new');
 });

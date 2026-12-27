@@ -220,8 +220,8 @@ export const api = {
     }
   },
 
-  async getVideoDetail(sourceId: string, vodId: string | number): Promise<VideoDetail> {
-    return request<VideoDetail>(`/detail?source_id=${encodeURIComponent(sourceId)}&vod_id=${encodeURIComponent(vodId)}`, {}, '获取资源详情失败');
+  async getVideoDetail(sourceId: string, vodId: string | number, signal?: AbortSignal): Promise<VideoDetail> {
+    return request<VideoDetail>(`/detail?source_id=${encodeURIComponent(sourceId)}&vod_id=${encodeURIComponent(vodId)}`, { signal }, '获取资源详情失败');
   },
 
   // Downloads
@@ -262,10 +262,10 @@ export const api = {
     return allResults;
   },
 
-  async getDownloadTasks(userId?: string): Promise<DownloadTask[]> {
+  async getDownloadTasks(userId?: string, signal?: AbortSignal): Promise<DownloadTask[]> {
     const url = userId ? `${BASE_URL}/download/tasks?user_id=${encodeURIComponent(userId)}` : `${BASE_URL}/download/tasks`;
     const res = await authFetch(url, {
-      headers: getAuthHeaders(),
+      headers: getAuthHeaders(), signal,
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok || json.code !== 200) {

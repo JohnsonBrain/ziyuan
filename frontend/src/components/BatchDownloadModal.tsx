@@ -7,20 +7,27 @@ import { parseEpisodeNum } from '../utils/episode';
 import { parseEpisodeRangeExpression, buildEpisodeChunks } from '../utils/episodeSelection';
 import { useToast } from './Toast';
 
+const emptyEpisodes: Episode[] = [];
+
 interface BatchDownloadModalProps {
   detail: VideoDetail;
   allSources?: AggregatedSource[];
   existingTasks?: DownloadTask[];
-  onSwitchSource?: (source: AggregatedSource) => Promise<void>;
+  onSwitchSource?: (source: AggregatedSource) => Promise<boolean>;
   onClose: () => void;
   onSubmit: (title: string, sourceName: string, episodes: Episode[], autoMerge?: boolean) => Promise<void>;
   onGoToDownloads: () => void;
 }
 
-export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
+export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = props => {
+  const { sourceId, sourceName, vodId, vodName } = props.detail;
+  return <BatchPicker key={JSON.stringify([sourceId, sourceName, vodId, vodName])} {...props} />;
+};
+
+const BatchPicker: React.FC<BatchDownloadModalProps> = ({
   detail,
   allSources,
-  existingTasks = [],
+  existingTasks,
   onSwitchSource,
   onClose,
   onSubmit,
@@ -31,17 +38,11 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
   const activePlaylist = detail?.playlists?.[currentPlaylistIdx] || detail?.playlists?.[0];
 
   // Map of episode name / number -> TaskStatus for the current video title (supports fuzzy numbering like "01" vs "第1集")
-  const existingEpisodeMap = useMemo(() => {
+  const episodeStatus = useMemo(() => {
     const nameMap = new Map<string, TaskStatus>();
     const numMap = new Map<number, TaskStatus>();
-    if (!existingTasks || !detail) {
-      return {
-        get: (_name: string): TaskStatus | undefined => undefined,
-        has: (_name: string): boolean => false,
-      };
-    }
     const cleanTitle = detail.vodName.trim();
-    for (const t of existingTasks) {
+    for (const t of existingTasks ?? []) {
       if (t.title.trim() === cleanTitle) {
         nameMap.set(t.episode.trim(), t.status);
         const epNum = parseEpisodeNum(t.episode);
@@ -50,39 +51,30 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
         }
       }
     }
-    return {
-      get: (name: string): TaskStatus | undefined => {
-        const trimmed = name.trim();
-        if (nameMap.has(trimmed)) return nameMap.get(trimmed);
-        const num = parseEpisodeNum(trimmed);
-        if (num !== null && numMap.has(num)) return numMap.get(num);
-        return undefined;
-      },
-      has: (name: string): boolean => {
-        const trimmed = name.trim();
-        if (nameMap.has(trimmed)) return true;
-        const num = parseEpisodeNum(trimmed);
-        return num !== null && numMap.has(num);
-      },
+    return (name: string) => {
+      const trimmed = name.trim();
+      const status = nameMap.get(trimmed);
+      if (status) return status;
+      const num = parseEpisodeNum(trimmed);
+      return num === null ? undefined : numMap.get(num);
     };
-  }, [existingTasks, detail]);
+  }, [existingTasks, detail.vodName]);
 
-  const hasExistingEpisodes = useMemo(() => {
-    if (!activePlaylist) return false;
-    return activePlaylist.episodes?.some(ep => existingEpisodeMap.has(ep.name.trim())) ?? false;
-  }, [activePlaylist, existingEpisodeMap]);
-
-  const [selectedUrls, setSelectedUrls] = useState<Set<string>>(() => {
-    const episodes = activePlaylist?.episodes || [];
-    const unDownloaded = episodes.filter(e => {
-      const st = existingEpisodeMap.get(e.name.trim());
-      return st !== 'completed' && st !== 'downloading' && st !== 'merging' && st !== 'pending';
+  // A URL may be shared by multiple episodes. Position is relative to the original playlist,
+  // independent of display order, and always submitted in that playlist's order.
+  const episodes = activePlaylist?.episodes ?? emptyEpisodes;
+  const statuses = useMemo(() => episodes.map(ep => episodeStatus(ep.name)), [episodes, episodeStatus]);
+  const hasExistingEpisodes = statuses.some(Boolean);
+  const unDownloaded = useMemo(() => {
+    const indices = new Set<number>();
+    statuses.forEach((status, i) => {
+      if (!status || status === 'failed' || status === 'paused') indices.add(i);
     });
-    if (unDownloaded.length > 0 && unDownloaded.length < episodes.length) {
-      return new Set(unDownloaded.map(e => e.url));
-    }
-    return new Set(episodes.map(e => e.url));
-  });
+    return indices;
+  }, [statuses]);
+  // Refresh automatic suggestions until the first explicit user choice.
+  const [manualSelection, setSelection] = useState<Set<number> | null>(null);
+  const selected = manualSelection ?? unDownloaded;
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [switchingSource, setSwitchingSource] = useState(false);
@@ -90,10 +82,10 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
   const [autoMerge, setAutoMerge] = useState<boolean>(false);
   const [isReversed, setIsReversed] = useState<boolean>(false);
 
-  const displayedEpisodes = useMemo(() => {
-    const list = activePlaylist?.episodes || [];
-    return isReversed ? [...list].reverse() : list;
-  }, [activePlaylist?.episodes, isReversed]);
+  const displayedIndices = useMemo(() => {
+    const indices = Array.from(episodes.keys());
+    return isReversed ? indices.reverse() : indices;
+  }, [episodes, isReversed]);
 
   // Range selection states
   const [rangeStart, setRangeStart] = useState<number>(1);
@@ -101,26 +93,15 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
   const [rangeExpr, setRangeExpr] = useState<string>('');
   const lastClickedIndexRef = useRef<number | null>(null);
 
-  // Sync selected episodes when detail or existing task status changes
-  useEffect(() => {
-    setCurrentPlaylistIdx(0);
-    const pl = detail?.playlists?.[0];
-    if (pl?.episodes) {
-      const unDownloaded = pl.episodes.filter(e => {
-        const st = existingEpisodeMap.get(e.name.trim());
-        return st !== 'completed' && st !== 'downloading' && st !== 'merging' && st !== 'pending';
-      });
-      if (unDownloaded.length > 0 && unDownloaded.length < pl.episodes.length) {
-        setSelectedUrls(new Set(unDownloaded.map(e => e.url)));
-      } else {
-        setSelectedUrls(new Set(pl.episodes.map(e => e.url)));
-      }
-      setRangeStart(1);
-      setRangeEnd(Math.min(10, pl.episodes.length));
-    } else {
-      setSelectedUrls(new Set());
-    }
-  }, [detail, existingEpisodeMap]);
+  const changePlaylist = (index: number) => {
+    if (index === currentPlaylistIdx) return;
+    setCurrentPlaylistIdx(index);
+    setSelection(null);
+    lastClickedIndexRef.current = null;
+    setRangeStart(1);
+    setRangeEnd(Math.min(10, detail.playlists[index].episodes.length));
+    setRangeExpr('');
+  };
 
   // ESC key to close modal
   useEffect(() => {
@@ -140,96 +121,52 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
     [activePlaylist]
   );
 
-  const selectRange = (start: number, end: number, replace = false) => {
-    if (!activePlaylist?.episodes) return;
-    const episodes = activePlaylist.episodes;
-    const s = Math.max(1, Math.min(start, end));
-    const e = Math.min(episodes.length, Math.max(start, end));
-    const next = replace ? new Set<string>() : new Set(selectedUrls);
+  const replaceSelection = (next: Set<number>) => {
+    lastClickedIndexRef.current = null;
+    setSelection(next);
+  };
 
-    for (let i = s - 1; i < e; i++) {
-      if (episodes[i]) {
-        next.add(episodes[i].url);
-      }
-    }
-    setSelectedUrls(next);
+  const selectRange = (start: number, end: number, replace = false) => {
+    const first = Math.max(1, Math.min(start, end));
+    const last = Math.min(episodes.length, Math.max(start, end));
+    const next = replace ? new Set<number>() : new Set(selected);
+    for (let i = first - 1; i < last; i++) next.add(i);
+    replaceSelection(next);
   };
 
   const applyRangeExpression = (expr: string) => {
-    if (!activePlaylist?.episodes) return;
-    const episodes = activePlaylist.episodes;
-    const idxs = parseEpisodeRangeExpression(expr, episodes.length);
-    if (idxs.length === 0) return;
-    const next = new Set<string>();
-    for (const i of idxs) {
-      if (episodes[i - 1]) next.add(episodes[i - 1].url);
-    }
-    setSelectedUrls(next);
+    const positions = parseEpisodeRangeExpression(expr, episodes.length);
+    if (positions.length) replaceSelection(new Set(positions.map(n => n - 1)));
   };
 
-  const toggleSelect = (url: string, index: number, isShift?: boolean) => {
-    if (isShift && lastClickedIndexRef.current !== null && displayedEpisodes) {
-      const episodes = displayedEpisodes;
-      const start = Math.min(lastClickedIndexRef.current, index);
-      const end = Math.max(lastClickedIndexRef.current, index);
-      const next = new Set(selectedUrls);
-      for (let i = start; i <= end; i++) {
-        if (episodes[i]) {
-          next.add(episodes[i].url);
-        }
-      }
-      setSelectedUrls(next);
-      lastClickedIndexRef.current = index;
+  const toggleSelect = (index: number, shift: boolean) => {
+    const anchor = lastClickedIndexRef.current;
+    lastClickedIndexRef.current = index;
+    if (shift && anchor !== null) {
+      const next = new Set(selected);
+      for (let i = Math.min(anchor, index); i <= Math.max(anchor, index); i++) next.add(i);
+      setSelection(next);
       return;
     }
-
-    lastClickedIndexRef.current = index;
-    const next = new Set(selectedUrls);
-    if (next.has(url)) {
-      next.delete(url);
-    } else {
-      next.add(url);
-    }
-    setSelectedUrls(next);
+    const next = new Set(selected);
+    if (next.has(index)) next.delete(index);
+    else next.add(index);
+    setSelection(next);
   };
 
-  const selectAll = () => {
-    setSelectedUrls(new Set(activePlaylist?.episodes?.map(e => e.url) || []));
-  };
-
-  const selectNone = () => {
-    setSelectedUrls(new Set());
-  };
-
-  const invertSelect = () => {
-    const next = new Set<string>();
-    activePlaylist?.episodes?.forEach(e => {
-      if (!selectedUrls.has(e.url)) {
-        next.add(e.url);
-      }
-    });
-    setSelectedUrls(next);
-  };
-
-  const selectUnDownloaded = () => {
-    if (!activePlaylist?.episodes) return;
-    const next = new Set<string>();
-    activePlaylist.episodes.forEach(e => {
-      const st = existingEpisodeMap.get(e.name.trim());
-      if (st !== 'completed' && st !== 'downloading' && st !== 'merging' && st !== 'pending') {
-        next.add(e.url);
-      }
-    });
-    setSelectedUrls(next);
-  };
+  const selectAll = () => replaceSelection(new Set(displayedIndices));
+  const selectNone = () => replaceSelection(new Set());
+  const invertSelect = () => replaceSelection(new Set(displayedIndices.filter(i => !selected.has(i))));
+  const selectUnDownloaded = () => replaceSelection(new Set(unDownloaded));
 
   const handleStartDownload = async () => {
-    if (selectedUrls.size === 0 || !activePlaylist?.episodes) return;
-    const episodesToDownload = activePlaylist.episodes.filter(e => selectedUrls.has(e.url));
+    if (selected.size === 0 || !activePlaylist?.episodes) return;
+    const episodesToDownload = episodes.filter((_, i) => selected.has(i));
+    setSelection(new Set(selected));
 
     setLoading(true);
     try {
-      await onSubmit(detail.vodName, detail.sourceName, episodesToDownload, autoMerge);
+      await onSubmit(detail.vodName, detail.sourceName, episodesToDownload, autoMerge && episodesToDownload.length >= 2);
       setSuccess(true);
     } catch (err) {
       if (getErrorMessage(err) === 'AUTH_REQUIRED') {
@@ -304,8 +241,8 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
             <div className="text-center py-8 space-y-4">
               <CheckCircle2 className="h-16 w-16 text-emerald-400 mx-auto" />
               <div className="text-lg font-medium text-white">下载任务已成功提交到后台下载引擎！</div>
-              <p className="text-sm text-slate-400">已将 {selectedUrls.size} 个视频分片任务加入下载调度队列</p>
-              {autoMerge && selectedUrls.size >= 2 && (
+              <p className="text-sm text-slate-400">已将 {selected.size} 个视频分片任务加入下载调度队列</p>
+              {autoMerge && selected.size >= 2 && (
                 <div className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-indigo-950/60 border border-indigo-700/60 text-indigo-300 text-xs">
                   <span>✨ 已开启「自动合并」：所选分集全部下载完成后，将在后台自动合并为单个 MP4。</span>
                 </div>
@@ -326,7 +263,7 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
               </div>
             </div>
           ) : (
-            <>
+            <fieldset disabled={loading || switchingSource} className="min-w-0 space-y-4">
               {/* 1. Multiple Sources Selector Card */}
               {uniqueSources && uniqueSources.length > 1 && (
                 <div className="bg-slate-950/60 rounded-xl border border-slate-800/80 p-3 space-y-2">
@@ -423,19 +360,7 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
                           key={idx}
                           type="button"
                           onClick={() => {
-                            setCurrentPlaylistIdx(idx);
-                            const eps = pl.episodes || [];
-                            const unDownloaded = eps.filter(e => {
-                              const st = existingEpisodeMap.get(e.name.trim());
-                              return st !== 'completed' && st !== 'downloading' && st !== 'merging' && st !== 'pending';
-                            });
-                            if (unDownloaded.length > 0 && unDownloaded.length < eps.length) {
-                              setSelectedUrls(new Set(unDownloaded.map(e => e.url)));
-                            } else {
-                              setSelectedUrls(new Set(eps.map(e => e.url)));
-                            }
-                            setRangeStart(1);
-                            setRangeEnd(Math.min(10, eps.length));
+                            changePlaylist(idx);
                           }}
                           className={`text-xs px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center space-x-1.5 border ${
                             isCurrentLine
@@ -462,7 +387,7 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
               <div className="space-y-2 bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/80 text-xs">
                 {/* Status & Base Action Bar */}
                 <div className="flex items-center justify-between text-slate-400">
-                  <span>已选 <strong className="text-indigo-400 font-semibold">{selectedUrls.size}</strong> / {activePlaylist?.episodes?.length || 0} 集</span>
+                  <span>已选 <strong className="text-indigo-400 font-semibold">{selected.size}</strong> / {activePlaylist?.episodes?.length || 0} 集</span>
                   <div className="flex items-center space-x-2">
                     {hasExistingEpisodes && (
                       <button
@@ -605,13 +530,14 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
 
               {/* Episode Checkbox Grid */}
               <div className="grid grid-cols-[repeat(auto-fill,minmax(110px,160px))] gap-2 max-h-80 sm:max-h-96 overflow-y-auto p-1 scrollbar-thin">
-                {displayedEpisodes.map((ep, idx) => {
-                  const isSelected = selectedUrls.has(ep.url);
-                  const epStatus = existingEpisodeMap.get(ep.name.trim());
+                {displayedIndices.map(idx => {
+                  const ep = episodes[idx];
+                  const isSelected = selected.has(idx);
+                  const epStatus = statuses[idx];
                   return (
                     <button
                       key={idx}
-                      onClick={(e) => toggleSelect(ep.url, idx, e.shiftKey)}
+                      onClick={(e) => toggleSelect(idx, e.shiftKey)}
                       className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium border text-left transition select-none max-w-[170px] ${
                         isSelected
                           ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
@@ -640,7 +566,7 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
                   );
                 })}
               </div>
-            </>
+            </fieldset>
           )}
         </div>
 
@@ -648,10 +574,11 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
         {!success && (
           <div className="sticky bottom-0 z-20 flex flex-col sm:flex-row items-center justify-between gap-3 px-6 py-4 border-t border-slate-800/80 bg-slate-950/95 backdrop-blur-md shadow-2xl shadow-black/80">
             <div className="flex items-center space-x-3">
-              {selectedUrls.size >= 2 ? (
+              {selected.size >= 2 ? (
                 <label className="flex items-center space-x-2 text-xs text-slate-300 hover:text-white cursor-pointer select-none">
                   <input
                     type="checkbox"
+                    disabled={loading || switchingSource}
                     checked={autoMerge}
                     onChange={(e) => setAutoMerge(e.target.checked)}
                     className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
@@ -673,13 +600,13 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
               </button>
               <button
                 onClick={handleStartDownload}
-                disabled={selectedUrls.size === 0 || loading || switchingSource}
+                disabled={selected.size === 0 || loading || switchingSource}
                 className={`flex items-center space-x-1.5 px-5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-semibold shadow-lg shadow-indigo-600/30 hover:shadow-indigo-600/40 border border-indigo-500/30 transition active:scale-95 cursor-pointer ${
-                  selectedUrls.size === 0 || loading || switchingSource ? 'opacity-50 cursor-not-allowed' : ''
+                  selected.size === 0 || loading || switchingSource ? 'opacity-50 cursor-not-allowed' : ''
                 }`}
               >
                 <Download className="h-4 w-4" />
-                <span>{loading ? '正在提交调度...' : `开始下载 (${selectedUrls.size})`}</span>
+                <span>{loading ? '正在提交调度...' : `开始下载 (${selected.size})`}</span>
               </button>
             </div>
           </div>

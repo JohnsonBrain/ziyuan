@@ -113,6 +113,39 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   resultsRef.current = results;
   const [hasSearched, setHasSearched] = useState(cachedState.hasSearched);
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailRequest = useRef<AbortController | null>(null);
+  const cancelDetail = useCallback(() => {
+    detailRequest.current?.abort();
+    detailRequest.current = null;
+    setDetailLoading(false);
+  }, []);
+
+  useEffect(() => {
+    setDetailLoading(false);
+    return () => {
+      detailRequest.current?.abort();
+      detailRequest.current = null;
+    };
+  }, [user?.id]);
+
+  // Playback, downloads and history share one detail overlay. Only its latest owner
+  // may publish a result, show an error or dismiss the loading indicator.
+  const loadDetail = useCallback(async (message: string, load: (signal: AbortSignal) => Promise<void>) => {
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
+    setDetailLoading(true);
+    try {
+      await load(controller.signal);
+      return !controller.signal.aborted;
+    } catch (err) {
+      if (!controller.signal.aborted) error(message + '：' + (getErrorMessage(err) || String(err)));
+      return false;
+    } finally {
+      if (detailRequest.current === controller) cancelDetail();
+    }
+  }, [cancelDetail, error]);
+
   const [activeVideo, setActiveVideo] = useState<AggregatedVideo | null>(null);
 
   // Filters
@@ -380,14 +413,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
   const handlePlayFromHistory = async (item: WatchHistory) => {
     if (item.userId !== userRef.current?.id || !isCurrentViewer(item.userId)) return;
-    setDetailLoading(true);
-    try {
+    await loadDetail('无法加载播放线路', async signal => {
       let targetVideo =
         results.find((v) => v.title === item.videoTitle) ||
         favorites.find((v) => v.title === item.videoTitle);
 
       if (!targetVideo) {
-        const searchRes = await api.searchVideos(item.videoTitle, 1);
+        const searchRes = await api.searchVideos(item.videoTitle, 1, [], signal);
+        if (signal.aborted) return;
         const normalizedTitle = item.videoTitle.trim().toLocaleLowerCase();
         const found = (searchRes.results || []).find(
           video => video.title.trim().toLocaleLowerCase() === normalizedTitle
@@ -406,15 +439,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
       }
       if (userRef.current?.id !== item.userId || !isCurrentViewer(item.userId)) return;
 
+      const detail = await fetchVideoDetailWithFallback(targetVideo, signal);
+      if (signal.aborted || userRef.current?.id !== item.userId || !isCurrentViewer(item.userId)) return;
       setActiveVideo(targetVideo);
-      const detail = await fetchVideoDetailWithFallback(targetVideo);
       setPlayingInitialEp({ name: item.episodeName, url: '' });
       setPlayingDetail(detail);
-    } catch (err) {
-      error(`无法加载播放线路: ${getErrorMessage(err) || err}`);
-    } finally {
-      setDetailLoading(false);
-    }
+    });
   };
 
   const saveHistory = (term: string) => {
@@ -725,6 +755,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
 
   const fetchVideoDetailWithFallback = useCallback(async (
     video: AggregatedVideo,
+    signal: AbortSignal,
     targetSource?: AggregatedSource
   ): Promise<VideoDetail> => {
     const cleanSources = deduplicateSources(video.sources);
@@ -736,7 +767,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     for (let i = 0; i < candidateSources.length; i++) {
       const src = candidateSources[i];
       try {
-        const detail = await api.getVideoDetail(src.sourceId, src.vodId);
+        const detail = await api.getVideoDetail(src.sourceId, src.vodId, signal);
+        if (signal.aborted) throw signal.reason;
         if (detail && detail.playlists && detail.playlists.some((p) => p.episodes && p.episodes.length > 0)) {
           if (i > 0) {
             info(`首选源未响应，已自动平滑降级切换至备用源:「${src.sourceName}」`);
@@ -744,6 +776,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
           return detail;
         }
       } catch (err) {
+        if (signal.aborted) throw err;
         lastError = err;
         console.warn(`Source ${src.sourceName} failed:`, err);
       }
@@ -751,73 +784,45 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     throw new Error(lastError ? getErrorMessage(lastError) : '所有聚合线路均未响应');
   }, [info]);
 
-  const handleOpenPlay = useCallback(async (video: AggregatedVideo, specificSource?: AggregatedSource) => {
-    // Explicitly reset initial episode anchor to isolate from previous watch history clicks
-    setPlayingInitialEp(undefined);
-    const cleanVideo = {
-      ...video,
-      sources: deduplicateSources(video.sources),
-    };
+  const openVideo = useCallback(async (
+    mode: 'play' | 'download', video: AggregatedVideo, specificSource?: AggregatedSource
+  ) => {
+    const cleanVideo = { ...video, sources: deduplicateSources(video.sources) };
     if (cleanVideo.sources.length === 0) {
       error('该影视暂无可用采集线路');
       return;
     }
-    setDetailLoading(true);
-    setActiveVideo(cleanVideo);
-    try {
-      const detail = await fetchVideoDetailWithFallback(cleanVideo, specificSource);
-      setPlayingDetail(detail);
-    } catch (err) {
-      error(`加载播放线路失败: ${getErrorMessage(err) || err}`);
-    } finally {
-      setDetailLoading(false);
-    }
-  }, [error, fetchVideoDetailWithFallback]);
-
-  const handleOpenDownload = useCallback(async (video: AggregatedVideo, specificSource?: AggregatedSource) => {
-    setPlayingInitialEp(undefined);
-    const cleanVideo = {
-      ...video,
-      sources: deduplicateSources(video.sources),
-    };
-    if (cleanVideo.sources.length === 0) {
-      error('该影视暂无可用采集线路');
-      return;
-    }
-    setDetailLoading(true);
-    setActiveVideo(cleanVideo);
-    try {
+    const downloading = mode === 'download';
+    await loadDetail(downloading ? '加载下载资源失败' : '加载播放线路失败', async signal => {
       const owner = userRef.current?.id;
       const [detail, tasks] = await Promise.all([
-        fetchVideoDetailWithFallback(cleanVideo, specificSource),
-        owner ? api.getDownloadTasks().catch(() => undefined) : undefined,
+        fetchVideoDetailWithFallback(cleanVideo, signal, specificSource),
+        downloading && owner ? api.getDownloadTasks(undefined, signal).catch(() => undefined) : undefined,
       ]);
-      if (owner && owner === userRef.current?.id && tasks) setExistingTasks(tasks);
-      setDownloadDetail(detail);
-    } catch (err) {
-      error(`加载下载资源失败: ${getErrorMessage(err) || err}`);
-    } finally {
-      setDetailLoading(false);
-    }
-  }, [error, fetchVideoDetailWithFallback]);
+      if (signal.aborted || owner !== userRef.current?.id) return;
+      if (tasks) setExistingTasks(tasks);
+      setPlayingInitialEp(undefined);
+      setActiveVideo(cleanVideo);
+      if (downloading) setDownloadDetail(detail);
+      else setPlayingDetail(detail);
+    });
+  }, [error, fetchVideoDetailWithFallback, loadDetail]);
+
+  const handleOpenPlay = useCallback((video: AggregatedVideo, source?: AggregatedSource) =>
+    openVideo('play', video, source), [openVideo]);
+  const handleOpenDownload = useCallback((video: AggregatedVideo, source?: AggregatedSource) =>
+    openVideo('download', video, source), [openVideo]);
 
   const handleSwitchSourceInModal = async (source: AggregatedSource) => {
-    if (!activeVideo) return;
-    setDetailLoading(true);
-    try {
-      const detail = await api.getVideoDetail(source.sourceId, source.vodId);
-      if (playingDetail) {
-        setPlayingDetail(detail);
-      }
-      if (downloadDetail) {
-        setDownloadDetail(detail);
-      }
-      success(`已切换至采集源「${source.sourceName}」`);
-    } catch (err) {
-      error(`切换线路失败: ${getErrorMessage(err) || err}`);
-    } finally {
-      setDetailLoading(false);
-    }
+    if (!activeVideo) return false;
+    return loadDetail('切换线路失败', async signal => {
+      const detail = await api.getVideoDetail(source.sourceId, source.vodId, signal);
+      if (signal.aborted) return;
+      if (!detail?.playlists?.some(pl => pl.episodes?.length)) throw new Error('该线路没有可用分集');
+      if (playingDetail) setPlayingDetail(detail);
+      if (downloadDetail) setDownloadDetail(detail);
+      success('已切换至采集源「' + source.sourceName + '」');
+    });
   };
 
   const handleSubmitDownload = async (title: string, sourceName: string, episodes: Episode[], autoMerge?: boolean) => {
@@ -1226,6 +1231,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
           <div className="bg-slate-900 border border-slate-800 px-6 py-4 rounded-2xl shadow-xl flex items-center space-x-3">
             <Loader2 className="h-5 w-5 text-indigo-400 animate-spin" />
             <span className="text-sm text-slate-200">正在解析多源播放分片与清晰度...</span>
+            <button type="button" className="text-xs text-indigo-300 hover:underline" onClick={cancelDetail}>
+              取消加载
+            </button>
           </div>
         </div>
       )}
@@ -1636,6 +1644,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
             allSources={activeVideo?.sources}
             onSwitchSource={handleSwitchSourceInModal}
             onClose={() => {
+              cancelDetail();
               setPlayingDetail(null);
               setActiveVideo(null);
               setPlayingInitialEp(undefined);
@@ -1654,16 +1663,19 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
       {downloadDetail && (
         <React.Suspense fallback={null}>
           <BatchDownloadModal
+            key={user?.id}
             detail={downloadDetail}
             allSources={activeVideo?.sources}
             existingTasks={existingTasks}
             onSwitchSource={handleSwitchSourceInModal}
             onClose={() => {
+              cancelDetail();
               setDownloadDetail(null);
               setActiveVideo(null);
             }}
             onSubmit={handleSubmitDownload}
             onGoToDownloads={() => {
+              cancelDetail();
               setDownloadDetail(null);
               setActiveVideo(null);
               onGoToDownloads();

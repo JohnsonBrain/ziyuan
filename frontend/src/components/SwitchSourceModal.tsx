@@ -1,9 +1,5 @@
-import {
-  getErrorMessage } from '../utils/error';
-import React,
-  { useState,
-  useEffect,
-  useMemo } from 'react';
+import { getErrorMessage } from '../utils/error';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Sparkles,
@@ -14,7 +10,7 @@ import {
   CheckCircle2,
   Radio,
 } from 'lucide-react';
-import { DownloadTask, AggregatedVideo, VideoDetail, Episode, AggregatedSource } from '../types';
+import { DownloadTask, AggregatedVideo, Episode, AggregatedSource } from '../types';
 import { api } from '../services/api';
 import { useToast } from './Toast';
 import { deduplicateSources } from '../utils/source';
@@ -26,7 +22,23 @@ interface SwitchSourceModalProps {
   onSuccess: () => void;
 }
 
-export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
+const titleKey = (title: string) => title.trim().toLowerCase();
+
+function matchEpisode(episodes: Episode[], name: string) {
+  const exact = episodes.find(ep => ep.name.trim() === name.trim());
+  if (exact) return exact;
+  const number = parseEpisodeNum(name);
+  if (number === null) return null;
+  const candidates = episodes.filter(ep => parseEpisodeNum(ep.name) === number);
+  // Multiple versions (e.g. upper and lower halves) require an explicit choice.
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = props => (
+  <SourcePicker key={props.task.id} {...props} />
+);
+
+const SourcePicker: React.FC<SwitchSourceModalProps> = ({
   task,
   onClose,
   onSuccess,
@@ -37,42 +49,24 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
   const [candidateVideo, setCandidateVideo] = useState<AggregatedVideo | null>(null);
   const [selectedSource, setSelectedSource] = useState<AggregatedSource | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [videoDetail, setVideoDetail] = useState<VideoDetail | null>(null);
+  const [allEpisodes, setAllEpisodes] = useState<Episode[]>([]);
+  const [detailError, setDetailError] = useState('');
+  const [retry, setRetry] = useState(0);
   const [selectedEpisode, setSelectedEpisode] = useState<Episode | null>(null);
   const [switching, setSwitching] = useState(false);
   const [showManualEpisodePicker, setShowManualEpisodePicker] = useState(false);
 
-  const targetEpNum = useMemo(() => parseEpisodeNum(task.episode), [task.episode]);
-
-  // Flattened episodes from all playlists of current video detail
-  const allEpisodes = useMemo(() => {
-    if (!videoDetail || !videoDetail.playlists) return [];
-    const eps: Episode[] = [];
-    for (const pl of videoDetail.playlists) {
-      for (const ep of pl.episodes || []) {
-        eps.push(ep);
-      }
-    }
-    return eps;
-  }, [videoDetail]);
-
-  // Search video candidates on mount
   useEffect(() => {
-    let cancelled = false;
-
+    const controller = new AbortController();
+    const { signal } = controller;
     const findSources = async () => {
       setLoading(true);
+      setCandidateVideo(null);
+      setSelectedSource(null);
       try {
-        const res = await api.searchVideos(task.title, 1);
-        if (cancelled) return;
-
-        const results = res.results || [];
-        // Match by exact title, or closest title
-        let found = results.find((v) => v.title.trim() === task.title.trim());
-        if (!found && results.length > 0) {
-          found = results[0];
-        }
-
+        const res = await api.searchVideos(task.title, 1, [], signal);
+        if (signal.aborted) return;
+        const found = res.results.find(v => titleKey(v.title) === titleKey(task.title));
         if (found) {
           const deduped: AggregatedVideo = {
             ...found,
@@ -97,78 +91,56 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
           }
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!signal.aborted) {
           error(`搜索备用采集源失败: ${getErrorMessage(err) || err}`);
         }
       } finally {
-        if (!cancelled) {
+        if (!signal.aborted) {
           setLoading(false);
         }
       }
     };
 
-    findSources();
-    return () => {
-      cancelled = true;
-    };
+    void findSources();
+    return () => controller.abort();
   }, [task.title, task.sourceName, error]);
 
-  // Fetch playlist whenever selected source changes
   useEffect(() => {
-    if (!selectedSource) {
-      setVideoDetail(null);
-      setSelectedEpisode(null);
-      return;
-    }
-
-    let cancelled = false;
+    setSelectedEpisode(null);
+    setAllEpisodes([]);
+    setShowManualEpisodePicker(false);
+    setDetailError('');
+    if (!selectedSource) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     const fetchDetail = async () => {
       setDetailLoading(true);
       try {
-        const detail = await api.getVideoDetail(selectedSource.sourceId, selectedSource.vodId);
-        if (cancelled) return;
-        setVideoDetail(detail);
-
-        // Find matching episode in playlists
-        let matched: Episode | null = null;
-        for (const pl of detail.playlists || []) {
-          for (const ep of pl.episodes || []) {
-            // 1. Exact name match
-            if (ep.name.trim() === task.episode.trim()) {
-              matched = ep;
-              break;
-            }
-            // 2. Numerical match if both have numbers
-            const num = parseEpisodeNum(ep.name);
-            if (targetEpNum !== null && num !== null && num === targetEpNum) {
-              matched = ep;
-              break;
-            }
-          }
-          if (matched) break;
+        const detail = await api.getVideoDetail(selectedSource.sourceId, selectedSource.vodId, signal);
+        if (signal.aborted) return;
+        if (!detail.vodName || titleKey(detail.vodName) !== titleKey(task.title)) {
+          throw new Error('线路返回的片名与原任务不一致，请更换线路');
         }
-
-        setSelectedEpisode(matched);
+        const episodes = (detail.playlists || []).flatMap(pl => pl.episodes || [])
+          .filter(ep => ep.url.trim() && ep.name.trim());
+        if (!episodes.length) throw new Error('该线路没有可用分集');
+        setAllEpisodes(episodes);
+        setSelectedEpisode(matchEpisode(episodes, task.episode));
       } catch (err) {
-        if (!cancelled) {
-          error(`解析采集源剧集列表失败: ${getErrorMessage(err) || err}`);
-        }
+        if (!signal.aborted) setDetailError(getErrorMessage(err) || '解析分集失败');
       } finally {
-        if (!cancelled) {
-          setDetailLoading(false);
-        }
+        if (!signal.aborted) setDetailLoading(false);
       }
     };
+    void fetchDetail();
+    return () => controller.abort();
+  }, [selectedSource, task.episode, task.title, retry]);
 
-    fetchDetail();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedSource, task.episode, targetEpNum, error]);
+  const canSwitch = !loading && !switching && !detailLoading && !!selectedSource && !!selectedEpisode;
 
   // Handle Execute Switch Source
   const handleConfirmSwitch = async () => {
-    if (!selectedSource || !selectedEpisode) {
+    if (!canSwitch || !selectedSource || !selectedEpisode) {
       error('请先选择有效的备用采集线路及对应剧集分集');
       return;
     }
@@ -282,14 +254,14 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
                   {candidateVideo.sources.map((s) => {
-                    const isSelected = selectedSource?.sourceId === s.sourceId;
+                    const isSelected = selectedSource === s;
                     const isOriginalFailed = s.sourceName === task.sourceName;
                     const latency = s.latencyMs;
 
                     return (
                       <div
-                        key={s.sourceId}
-                        onClick={() => setSelectedSource(s)}
+                        key={JSON.stringify([s.sourceId, s.vodId])}
+                        onClick={() => !switching && setSelectedSource(s)}
                         className={`p-3 rounded-xl border text-xs cursor-pointer transition flex items-center justify-between ${
                           isSelected
                             ? 'bg-indigo-600/20 border-indigo-500 text-white shadow-sm'
@@ -358,6 +330,13 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
                 {detailLoading ? (
                   <div className="py-3 text-center text-xs text-slate-500">
                     正在解析线路分集列表...
+                  </div>
+                ) : detailError ? (
+                  <div role="alert" className="text-xs text-amber-300">
+                    {detailError}
+                    <button type="button" className="ml-2 underline" onClick={() => setRetry(n => n + 1)}>
+                      重新解析
+                    </button>
                   </div>
                 ) : selectedEpisode ? (
                   <div className="flex items-center justify-between p-2.5 rounded-lg bg-emerald-950/20 border border-emerald-500/30 text-xs">
@@ -433,9 +412,9 @@ export const SwitchSourceModal: React.FC<SwitchSourceModalProps> = ({
           <button
             type="button"
             onClick={handleConfirmSwitch}
-            disabled={switching || !selectedEpisode || detailLoading}
+            disabled={!canSwitch}
             className={`inline-flex items-center space-x-1.5 px-5 py-2.5 rounded-xl text-xs font-bold text-white transition shadow-lg ${
-              switching || !selectedEpisode || detailLoading
+              !canSwitch
                 ? 'bg-indigo-600/40 text-slate-400 cursor-not-allowed shadow-none'
                 : 'bg-indigo-600 hover:bg-indigo-500 shadow-indigo-600/30 cursor-pointer active:scale-95'
             }`}

@@ -281,4 +281,21 @@ describe('VideoPlayerModal interactions', () => {
       expect.objectContaining({ method: 'POST', keepalive: true })
     );
   });
+
+  it('keeps the retry controls when a fallback switch is cancelled or fails', async () => {
+    const sources = ['测试源', '备用源'].map((sourceName, i) => ({
+      sourceName, sourceId: 's' + (i + 1), vodId: 'v1', vodRemarks: '', vodTime: '',
+    }));
+    const switchSource = vi.fn().mockResolvedValue(false);
+    const view = render(<VideoPlayerModal userId="alice" detail={detail} onClose={vi.fn()}
+      allSources={sources} onSwitchSource={switchSource} />);
+    await waitFor(() => expect(hlsMock.instances.length).toBe(1));
+    act(() => {
+      hlsMock.instances[0].handlers.get('error')?.forEach(fn => fn(null, { fatal: true, details: 'offline' }));
+    });
+    await act(async () => { fireEvent.click(view.getByText('一键换源 [备用源]')); });
+    expect(switchSource).toHaveBeenCalledWith(sources[1]);
+    expect(view.getByText('重试本源')).toBeTruthy();
+    expect(view.getByText('播放源加载失败 (offline)')).toBeTruthy();
+  });
 });
