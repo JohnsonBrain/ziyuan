@@ -224,6 +224,7 @@ func (s *DB) createTables() error {
 		`CREATE INDEX IF NOT EXISTS idx_tasks_created ON download_tasks(created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON download_tasks(user_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_user_status ON download_tasks(user_id, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_user_status_time ON download_tasks(user_id, status, created_at DESC, id DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_user_created ON download_tasks(user_id, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_title ON download_tasks(title);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_priority ON download_tasks(priority DESC, created_at DESC);`,

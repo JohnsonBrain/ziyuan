@@ -14,13 +14,18 @@ export interface TaskCounts {
 
 /** Count tasks into the download center's status buckets. */
 export function computeTaskCounts(list: DownloadTask[]): TaskCounts {
-  return {
-    all: list.length,
-    downloading: list.filter((t) => t.status === 'downloading' || t.status === 'merging').length,
-    completed: list.filter((t) => t.status === 'completed').length,
-    failed: list.filter((t) => t.status === 'failed').length,
-    other: list.filter((t) => t.status === 'paused' || t.status === 'pending').length,
-  };
+  const counts = { all: list.length, downloading: 0, completed: 0, failed: 0, other: 0 };
+  for (const { status } of list) {
+    switch (status) {
+      case 'downloading':
+      case 'merging': counts.downloading++; break;
+      case 'completed': counts.completed++; break;
+      case 'failed': counts.failed++; break;
+      case 'paused':
+      case 'pending': counts.other++; break;
+    }
+  }
+  return counts;
 }
 
 /** Compare two bucket counts for equality (used to avoid redundant state updates). */

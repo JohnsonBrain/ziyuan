@@ -3,11 +3,13 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ziyuan-backend/internal/auth"
 	"ziyuan-backend/internal/downloader"
@@ -41,6 +43,8 @@ func newValidationTestServer(t *testing.T, user *model.User) (*gin.Engine, *stor
 		c.Set(auth.ContextUserKey, user)
 		c.Next()
 	})
+	apiGroup.GET("/download/tasks", downloadHandler.GetTasks)
+	apiGroup.GET("/download/playlist", downloadHandler.GetPlaylist)
 	apiGroup.POST("/history", historyHandler.SaveHistory)
 	apiGroup.DELETE("/history/:id", historyHandler.DeleteHistory)
 	apiGroup.POST("/downloads/merge-episodes", downloadHandler.MergeEpisodes)
@@ -219,6 +223,71 @@ func TestMergeEpisodesRequiresOneSeries(t *testing.T) {
 		response := sendJSON(t, r, http.MethodPost, "/api/downloads/merge-episodes", request)
 		if response.Code != http.StatusBadRequest {
 			t.Fatalf("invalid merge %+v: got %d, want 400", request, response.Code)
+		}
+	}
+}
+
+func TestTaskPageOrdering(t *testing.T) {
+	user := validationUser()
+	r, db := newValidationTestServer(t, user)
+	for i, id := range []string{"b", "a", "c"} {
+		task := &model.DownloadTask{ID: id, CreatedAt: time.Unix(100, 0), UserID: user.ID, Status: model.StatusFailed, TotalBytes: []int64{2, 2, 1}[i], Progress: float64(i), SpeedBytesSec: int64(i)}
+		if err := db.SaveTask(task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]string{
+		"sortBy=size&order=asc&page=1": "c",
+		"sortBy=size&order=asc&page=2": "a",
+		"sortBy=size&order=asc&page=3": "b",
+		"sortBy=progress&order=desc":   "c",
+		"sortBy=speed&order=asc":       "b",
+		"sortBy=createdAt&order=asc":   "a",
+		"sortBy=unknown&order=asc":     "c",
+	} {
+		w := sendJSON(t, r, http.MethodGet, "/api/download/tasks?limit=1&status=failed&"+query, nil)
+		var response struct{ Data storage.TaskPage }
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		page := response.Data
+		if page.Total != 3 || page.Counts.Failed != 3 || len(page.Tasks) != 1 || page.Tasks[0].ID != want {
+			t.Fatalf("%s: want %s, got %s", query, want, w.Body.String())
+		}
+	}
+	w := sendJSON(t, r, http.MethodGet, "/api/download/tasks?limit=9999&page=-1", nil)
+	data := decodeData(t, w)
+	if data["page"] != float64(1) || data["limit"] != float64(500) {
+		t.Fatal(data)
+	}
+}
+
+func TestPlaylistIncludesEntireSeriesForCurrentUser(t *testing.T) {
+	user := validationUser()
+	r, db := newValidationTestServer(t, user)
+	var tasks []*model.DownloadTask
+	for i := range 301 {
+		name := fmt.Sprintf("episode-%d", i)
+		tasks = append(tasks, &model.DownloadTask{ID: name, Episode: name, Title: "Show", UserID: user.ID, Status: model.StatusCompleted, RelativePath: name + ".mp4"})
+	}
+	tasks = append(tasks,
+		&model.DownloadTask{ID: "other", UserID: "other", Title: "Show", Status: model.StatusCompleted, RelativePath: "other.mp4"},
+		&model.DownloadTask{ID: "similar", UserID: user.ID, Title: "Show 2", Status: model.StatusCompleted, RelativePath: "similar.mp4"},
+		&model.DownloadTask{ID: "failed", UserID: user.ID, Title: "Show", Status: model.StatusFailed, RelativePath: "failed.mp4"})
+	if err := db.BatchSaveTasks(tasks); err != nil {
+		t.Fatal(err)
+	}
+	w := sendJSON(t, r, http.MethodGet, "/api/download/playlist?title=Show&user_id=other", nil)
+	var response struct{ Data []storage.PlaylistEntry }
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data) != 301 {
+		t.Fatalf("playlist length %d, status %d", len(response.Data), w.Code)
+	}
+	for _, e := range response.Data {
+		if !strings.HasPrefix(e.ID, "episode-") || e.RelativePath != e.ID+".mp4" {
+			t.Fatalf("unexpected entry %+v", e)
 		}
 	}
 }

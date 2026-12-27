@@ -2,15 +2,20 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
-import type { DownloadTask } from '../types';
+import type { DownloadTask, VideoDetail } from '../types';
 import { DownloadsPage } from './DownloadsPage';
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock('../services/api', () => ({
   api: {
-    getDownloadTasks: vi.fn(), getDownloadTasksPaged: vi.fn(), getDiskSpace: vi.fn(), updateSettings: vi.fn(),
+    getCompletedPlaylist: vi.fn(), getDownloadTasks: vi.fn(), getDownloadTasksPaged: vi.fn(), getDiskSpace: vi.fn(), updateSettings: vi.fn(),
     getMediaToken: vi.fn(), subscribeDownloadEvents: vi.fn(() => vi.fn()), batchActionTasks: vi.fn(),
   },
+}));
+vi.mock('../components/VideoPlayerModal', () => ({
+  default: ({ detail }: { detail: VideoDetail }) => (
+    <div data-testid="playlist">{detail.playlists[0].episodes.map(ep => ep.name).join(',')}</div>
+  ),
 }));
 vi.mock('../context/AuthContext', () => {
   const user = { id: 'alice' };
@@ -99,4 +104,70 @@ it('fetches the corrected server page only once after the list shrinks', async (
   await act(async () => { fireEvent.click(screen.getByText('已完成 (0)')); });
   await act(async () => { fireEvent.click(screen.getByText('下一页')); });
   expect(vi.mocked(api.getDownloadTasksPaged).mock.calls.map(([options]) => options?.page)).toEqual([1, 2, 1]);
+});
+
+it('groups the complete series before pagination and skips the flat page request', async () => {
+  localStorage.setItem('zy_downloads_view_mode', 'grouped');
+  const series = Array.from({ length: 12 }, (_, i) => ({
+    ...task, id: String(i), episode: String(i + 1), status: 'completed' as const, progress: 100,
+  }));
+  vi.mocked(api.getDownloadTasks).mockResolvedValueOnce(series);
+  await act(async () => { render(<DownloadsPage />); });
+  fireEvent.click(screen.getByText('已完成 (12)'));
+  expect(screen.getByText('共 12 集')).toBeTruthy();
+  expect(screen.queryByText('下一页')).toBeNull();
+  expect(api.getDownloadTasksPaged).not.toHaveBeenCalled();
+  expect(api.getDownloadTasks).toHaveBeenCalledTimes(1);
+});
+
+it('requests global numeric ordering and returns to page one on a sort change', async () => {
+  const result = { tasks: [{ ...task, status: 'completed' as const }], total: 11, page: 1, limit: 10 };
+  vi.mocked(api.getDownloadTasksPaged).mockResolvedValue(result);
+  await act(async () => { render(<DownloadsPage />); });
+  await act(async () => { fireEvent.click(screen.getByText('已完成 (0)')); });
+  await act(async () => { fireEvent.click(screen.getByText('下一页')); });
+  await act(async () => {
+    fireEvent.change(screen.getByTitle('选择排序维度'), { target: { value: 'size' } });
+  });
+  await act(async () => { fireEvent.click(screen.getByTitle(/当前：倒序/)); });
+  expect(vi.mocked(api.getDownloadTasksPaged).mock.calls.map(([q]) => [q?.page, q?.sortBy, q?.order]))
+    .toEqual([[1, 'createdAt', 'desc'], [2, 'createdAt', 'desc'], [1, 'size', 'desc'], [1, 'size', 'asc']]);
+});
+
+it('offers retry instead of showing an empty list when loading fails', async () => {
+  vi.mocked(api.getDownloadTasks).mockRejectedValueOnce(new Error('offline'));
+  await act(async () => { render(<DownloadsPage />); });
+  expect(screen.queryByText('当前分类暂无下载任务')).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByText('重新加载')); });
+  expect(screen.getByText(task.title)).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('does not report success for a partial backup or selection', async () => {
+  await act(async () => { render(<DownloadsPage />); });
+  vi.mocked(api.getDownloadTasks).mockRejectedValueOnce(new Error('offline'));
+  await act(async () => { fireEvent.click(screen.getByText('导出清单')); });
+  expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('已取消导出'));
+  fireEvent.click(screen.getByTitle('勾选任务'));
+  vi.mocked(api.getDownloadTasks).mockResolvedValueOnce([]);
+  await act(async () => { fireEvent.click(screen.getByText('复制链接')); });
+  expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('已变更'));
+  expect(toast.success).not.toHaveBeenCalled();
+});
+
+it('plays the whole series in episode order and keeps the selected episode once', async () => {
+  const completed = { ...task, status: 'completed' as const };
+  vi.mocked(api.getDownloadTasksPaged).mockResolvedValueOnce({
+    tasks: [completed], total: 3, page: 1, limit: 10,
+  });
+  vi.mocked(api.getCompletedPlaylist).mockResolvedValueOnce([
+    { id: 'last', episode: '10', relativePath: '10.mp4' },
+    completed,
+    { id: 'second', episode: '2', relativePath: '2.mp4' },
+  ]);
+  await act(async () => { render(<DownloadsPage />); });
+  await act(async () => { fireEvent.click(screen.getByText('已完成 (0)')); });
+  await act(async () => { fireEvent.click(screen.getByText('播放')); });
+  expect(api.getCompletedPlaylist).toHaveBeenCalledWith(task.title);
+  expect((await screen.findByTestId('playlist')).textContent).toBe('01,2,10');
 });

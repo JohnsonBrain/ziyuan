@@ -92,7 +92,7 @@ export function groupSeries(
     for (const t of mergeTasks) {
       const taskTime = new Date(t.createdAt || 0).getTime();
       if (taskTime > latestTime) latestTime = taskTime;
-      if (t.status === 'merging') {
+      if (normalEpisodes.length > 0 && t.status === 'merging') {
         active++;
       }
     }

@@ -85,4 +85,11 @@ describe('groupSeries', () => {
     const groups = groupSeries(tasks, 'title', 'asc');
     expect(groups.map((g) => g.title)).toEqual(['Alpha', 'Beta']);
   });
+
+  it('counts a standalone active merge only once', () => {
+    const [group] = groupSeries([
+      task({ id: 'merge', sourceName: '本地合并', status: 'merging' }),
+    ], 'createdAt', 'desc');
+    expect(group.activeCount).toBe(1);
+  });
 });

@@ -144,6 +144,7 @@ func SetupRouter(db *storage.DB, agg *crawler.Aggregator, mgr *downloader.Manage
 			downloadGroup.GET("/disk-space", downloadHandler.GetDiskSpace)
 			downloadGroup.POST("/tasks", batchDownloadLimiter.Middleware(), downloadHandler.CreateTasks)
 			downloadGroup.GET("/tasks", downloadHandler.GetTasks)
+			downloadGroup.GET("/playlist", downloadHandler.GetPlaylist)
 			downloadGroup.GET("/tasks/:id", downloadHandler.GetTask)
 			downloadGroup.POST("/tasks/batch-action", downloadHandler.BatchAction)
 			downloadGroup.POST("/tasks/:id/pause", downloadHandler.PauseTask)

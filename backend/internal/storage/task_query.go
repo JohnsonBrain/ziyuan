@@ -59,42 +59,24 @@ func (s *DB) GetAllTasks() ([]*model.DownloadTask, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.Query(`
-		SELECT ` + taskQueryCols + ` 
-		FROM download_tasks ORDER BY priority DESC, created_at DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	settings := s.getSettingsNoLock()
-	var list []*model.DownloadTask
-	for rows.Next() {
-		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, t)
-	}
-	return list, rows.Err()
+	return s.queryTasksNoLock("SELECT " + taskQueryCols + " FROM download_tasks ORDER BY priority DESC, created_at DESC, id DESC")
 }
 
 func (s *DB) GetTasksByUser(userID string) ([]*model.DownloadTask, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.queryTasksNoLock("SELECT "+taskQueryCols+" FROM download_tasks WHERE user_id = ? ORDER BY priority DESC, created_at DESC, id DESC", userID)
+}
 
-	rows, err := s.db.Query(`
-		SELECT `+taskQueryCols+` 
-		FROM download_tasks WHERE user_id = ? ORDER BY priority DESC, created_at DESC
-	`, userID)
+func (s *DB) queryTasksNoLock(query string, args ...any) ([]*model.DownloadTask, error) {
+	settings := s.getSettingsNoLock()
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	settings := s.getSettingsNoLock()
-	var list []*model.DownloadTask
+	list := []*model.DownloadTask{}
 	for rows.Next() {
 		t, err := scanTaskRow(rows, settings.DownloadDir)
 		if err != nil {
@@ -105,7 +87,6 @@ func (s *DB) GetTasksByUser(userID string) ([]*model.DownloadTask, error) {
 	return list, rows.Err()
 }
 
-// GetTasksFiltered retrieves tasks with optional filtering by status, keyword, and user, supporting pagination
 // Pagination bounds for the task list. The page size cap keeps a single request
 // from serialising an arbitrarily large slice of the download_tasks table.
 const (
@@ -113,9 +94,54 @@ const (
 	maxTaskPage     = 100000
 )
 
-func (s *DB) GetTasksFiltered(userID, status, keyword string, page, limit int) ([]*model.DownloadTask, int, error) {
+type TaskPageQuery struct {
+	UserID, Status, Keyword string
+	SortBy, Order           string
+	Page, Limit             int
+}
+
+type TaskPage struct {
+	Tasks  []*model.DownloadTask `json:"tasks"`
+	Total  int                   `json:"total"`
+	Page   int                   `json:"page"`
+	Limit  int                   `json:"limit"`
+	Counts TaskCountsSummary     `json:"counts"`
+}
+
+// Use fixed SQL fragments only. The unique tie-breaker keeps page boundaries stable.
+func (q TaskPageQuery) orderSQL() string {
+	dir := " DESC"
+	if q.Order == "asc" {
+		dir = " ASC"
+	}
+	byTime := "created_at" + dir + ", id" + dir
+	switch q.SortBy {
+	case "createdAt":
+		return byTime
+	case "progress":
+		return "progress" + dir + ", " + byTime
+	case "size":
+		return "total_bytes" + dir + ", " + byTime
+	case "speed":
+		return "speed_bytes_sec" + dir + ", " + byTime
+	default:
+		return "priority DESC, created_at DESC, id DESC"
+	}
+}
+
+func (s *DB) GetTaskPage(q TaskPageQuery) (TaskPage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	userID, status, keyword := q.UserID, q.Status, strings.TrimSpace(q.Keyword)
+	counts, err := s.taskCountsNoLock(userID)
+	if err != nil {
+		return TaskPage{}, err
+	}
+	result := TaskPage{
+		Tasks: []*model.DownloadTask{}, Counts: counts,
+		Page: min(max(q.Page, 1), maxTaskPage), Limit: min(max(q.Limit, 1), maxTaskPageSize),
+	}
 
 	var whereClauses []string
 	var args []any
@@ -132,8 +158,8 @@ func (s *DB) GetTasksFiltered(userID, status, keyword string, page, limit int) (
 		args = append(args, status)
 	}
 
-	if kw := strings.TrimSpace(keyword); kw != "" {
-		kwPattern := "%" + escapeSQLLike(kw) + "%"
+	if keyword != "" {
+		kwPattern := "%" + escapeSQLLike(keyword) + "%"
 		whereClauses = append(whereClauses, "(title LIKE ? ESCAPE '\\' OR episode LIKE ? ESCAPE '\\' OR source_name LIKE ? ESCAPE '\\')")
 		args = append(args, kwPattern, kwPattern, kwPattern)
 	}
@@ -143,47 +169,26 @@ func (s *DB) GetTasksFiltered(userID, status, keyword string, page, limit int) (
 		whereSQL = "WHERE " + strings.Join(whereClauses, " AND ")
 	}
 
-	var total int
-	countSQL := "SELECT COUNT(*) FROM download_tasks " + whereSQL
-	if err := s.db.QueryRow(countSQL, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-
-	// Clamp client-supplied pagination before it reaches SQL: an unbounded limit
-	// loads the whole table into memory and (page-1)*limit overflows int on absurd
-	// inputs, which SQLite then interprets as "no limit at all".
-	if page < 1 {
-		page = 1
-	}
-	if page > maxTaskPage {
-		page = maxTaskPage
-	}
-	querySQL := "SELECT " + taskQueryCols + " FROM download_tasks " + whereSQL + " ORDER BY priority DESC, created_at DESC"
-	if limit > 0 {
-		if limit > maxTaskPageSize {
-			limit = maxTaskPageSize
+	// The tab summary already contains the unfiltered totals for these views.
+	switch {
+	case keyword == "" && status == "":
+		result.Total = counts.All
+	case keyword == "" && status == "completed":
+		result.Total = counts.Completed
+	case keyword == "" && status == "failed":
+		result.Total = counts.Failed
+	default:
+		if err := s.db.QueryRow("SELECT COUNT(*) FROM download_tasks "+whereSQL, args...).Scan(&result.Total); err != nil {
+			return TaskPage{}, err
 		}
-		offset := (page - 1) * limit
-		querySQL += " LIMIT ? OFFSET ?"
-		args = append(args, limit, offset)
 	}
-
-	rows, err := s.db.Query(querySQL, args...)
-	if err != nil {
-		return nil, 0, err
+	offset := (result.Page - 1) * result.Limit
+	if offset >= result.Total {
+		return result, nil
 	}
-	defer rows.Close()
-
-	settings := s.getSettingsNoLock()
-	var list []*model.DownloadTask
-	for rows.Next() {
-		t, err := scanTaskRow(rows, settings.DownloadDir)
-		if err != nil {
-			return nil, 0, err
-		}
-		list = append(list, t)
-	}
-	return list, total, rows.Err()
+	querySQL := "SELECT " + taskQueryCols + " FROM download_tasks " + whereSQL + " ORDER BY " + q.orderSQL() + " LIMIT ? OFFSET ?"
+	result.Tasks, err = s.queryTasksNoLock(querySQL, append(args, result.Limit, offset)...)
+	return result, err
 }
 
 type TaskCountsSummary struct {
@@ -194,11 +199,7 @@ type TaskCountsSummary struct {
 	Other       int `json:"other"`
 }
 
-// GetTaskCounts returns status summary counts for all tabs in a single lightweight query
-func (s *DB) GetTaskCounts(userID string) (TaskCountsSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
+func (s *DB) taskCountsNoLock(userID string) (TaskCountsSummary, error) {
 	var summary TaskCountsSummary
 	query := "SELECT status, COUNT(*) FROM download_tasks"
 	var args []any
@@ -291,4 +292,38 @@ func (s *DB) SeriesOutputPaths(relativeDir string) ([]string, error) {
 		paths = append(paths, path)
 	}
 	return paths, rows.Err()
+}
+
+type PlaylistEntry struct {
+	ID           string `json:"id"`
+	Episode      string `json:"episode"`
+	RelativePath string `json:"relativePath"`
+}
+
+// CompletedPlaylist reads only playback fields, without a fuzzy search or page cap.
+func (s *DB) CompletedPlaylist(userID, title string) ([]PlaylistEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dir := s.getSettingsNoLock().DownloadDir
+	rows, err := s.db.Query(`SELECT id, episode, COALESCE(relative_path,''), file_path FROM download_tasks
+        WHERE user_id=? AND title=? AND status='completed' ORDER BY episode, id`, userID, title)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entries := []PlaylistEntry{}
+	for rows.Next() {
+		var entry PlaylistEntry
+		var path string
+		if err := rows.Scan(&entry.ID, &entry.Episode, &entry.RelativePath, &path); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(entry.RelativePath) == "" {
+			entry.RelativePath = computeTaskRelativePath(path, dir)
+		}
+		if entry.RelativePath != "" {
+			entries = append(entries, entry)
+		}
+	}
+	return entries, rows.Err()
 }

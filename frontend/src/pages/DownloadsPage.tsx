@@ -40,7 +40,7 @@ import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { SeriesAccordionCard, GroupedSeries } from '../components/SeriesAccordionCard';
 import { compareEpisodeNames } from '../utils/episode';
-import { computeTaskCounts, filterTasks, sameTaskCounts, sortTasks } from '../utils/taskFilters';
+import { type FilterTab, type SortByField, type SortOrder, type TaskCounts, computeTaskCounts, filterTasks, sameTaskCounts, sortTasks } from '../utils/taskFilters';
 import { pageCount, clampPage, paginateSlice } from '../utils/pagination';
 import { toggleId, toggleMany, removeMany } from '../utils/selection';
 import { formatBytes, formatSpeed } from '../utils/format';
@@ -55,10 +55,6 @@ const MergeEpisodesModal = React.lazy(() =>
 const SwitchSourceModal = React.lazy(() =>
   import('../components/SwitchSourceModal').then((m) => ({ default: m.SwitchSourceModal }))
 );
-
-type FilterTab = 'all' | 'downloading' | 'completed' | 'failed' | 'other';
-type SortByField = 'createdAt' | 'progress' | 'speed' | 'size' | 'title';
-type SortOrder = 'desc' | 'asc';
 
 function applyTaskEvent(task: DownloadTask, event: DownloadEvent): DownloadTask {
   const speedBytesSec = event.speedBytesSec ?? task.speedBytesSec;
@@ -82,16 +78,9 @@ export const DownloadsPage: React.FC = () => {
   const { success, error, info } = useToast();
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
-  const filterTabRef = useRef(filterTab);
-  filterTabRef.current = filterTab;
-  const [taskCounts, setTaskCounts] = useState<{
-    all: number;
-    downloading: number;
-    completed: number;
-    failed: number;
-    other: number;
-  }>({ all: 0, downloading: 0, completed: 0, failed: 0, other: 0 });
+  const [taskCounts, setTaskCounts] = useState<TaskCounts>({ all: 0, downloading: 0, completed: 0, failed: 0, other: 0 });
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
   useEffect(() => {
@@ -106,7 +95,7 @@ export const DownloadsPage: React.FC = () => {
   // View mode: 'grouped' (按剧集折叠/聚合视图) vs 'flat' (平铺列表视图)
   const [viewMode, setViewMode] = useState<'grouped' | 'flat'>(() => {
     try {
-      return (localStorage.getItem('zy_downloads_view_mode') as 'grouped' | 'flat') || 'grouped';
+      return localStorage.getItem('zy_downloads_view_mode') === 'flat' ? 'flat' : 'grouped';
     } catch (_) {
       return 'grouped';
     }
@@ -140,7 +129,15 @@ export const DownloadsPage: React.FC = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [totalServerTasks, setTotalServerTasks] = useState<number | null>(null);
-  const isServerPaged = (filterTab === 'completed' || filterTab === 'failed') && totalServerTasks !== null;
+  // Natural title ordering and whole-series aggregation need the complete set.
+  const isGrouped = viewMode === 'grouped';
+  const serverTab = !isGrouped && sortBy !== 'title' && (filterTab === 'completed' || filterTab === 'failed')
+    ? filterTab : null;
+  const serverSort = serverTab && sortBy !== 'title' ? sortBy : null;
+  const serverOrder = serverTab ? sortOrder : null;
+  const isServerPaged = serverTab !== null;
+  const serverPagedRef = useRef(isServerPaged);
+  serverPagedRef.current = isServerPaged;
   const liveUpdatesRef = useRef<Map<string, DownloadEvent>>();
   // Mirror of the task list so the batched SSE flush can compute the next state
   // without doing work inside a setTasks updater (React runs updaters during render).
@@ -290,11 +287,13 @@ export const DownloadsPage: React.FC = () => {
       return;
     }
     try {
-      if (filterTab === 'completed' || filterTab === 'failed') {
+      if (serverTab && serverSort && serverOrder) {
         const pagedData = await api.getDownloadTasksPaged({
           page: currentPage,
           limit: pageSize,
-          status: filterTab,
+          status: serverTab,
+          sortBy: serverSort,
+          order: serverOrder,
           kw: debouncedSearchText.trim() || undefined,
         });
         if (request !== activeRequest.current) return;
@@ -331,8 +330,9 @@ export const DownloadsPage: React.FC = () => {
         setTotalServerTasks(null);
         setTaskCounts(computeTaskCounts(latest));
       }
-    } catch (err) {
-      if (request === activeRequest.current) console.error('Failed to fetch tasks:', err);
+      setLoadError(false);
+    } catch (_) {
+      if (request === activeRequest.current) setLoadError(true);
     } finally {
       if (request === activeRequest.current) {
         liveUpdatesRef.current = undefined;
@@ -347,19 +347,19 @@ export const DownloadsPage: React.FC = () => {
   const fetchTasksRef = useRef(fetchTasks);
   fetchTasksRef.current = fetchTasks;
 
-  // All, running and waiting share the full list. Only server-paged views
-  // depend on page size, page number and the debounced search query.
-  const serverTab = filterTab === 'completed' || filterTab === 'failed' ? filterTab : null;
   const serverPage = serverTab ? currentPage : 0;
   const serverLimit = serverTab ? pageSize : 0;
   const serverQuery = serverTab ? debouncedSearchText.trim() : '';
   useEffect(() => {
+    setLoading(true);
+    tasksRef.current = [];
+    setTasks([]);
     void fetchTasksRef.current();
     return () => {
       activeRequest.current = undefined;
       liveUpdatesRef.current = undefined;
     };
-  }, [user?.id, serverTab, serverPage, serverLimit, serverQuery]);
+  }, [user?.id, serverTab, serverPage, serverLimit, serverQuery, serverSort, serverOrder]);
 
   useEffect(() => {
     let cancelled = false;
@@ -404,7 +404,7 @@ export const DownloadsPage: React.FC = () => {
 
     // High-performance event batching: buffer high-frequency SSE progress updates
     // to avoid React state thrashing when dozens of tasks download simultaneously
-    const pendingEvents = new Map<string, DownloadEvent>();
+    let pendingEvents = new Map<string, DownloadEvent>();
     let rafId: number | null = null;
     let throttleTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshUnknownTimer: ReturnType<typeof setTimeout> | null = null;
@@ -413,6 +413,11 @@ export const DownloadsPage: React.FC = () => {
       if (refreshUnknownTimer) return;
       refreshUnknownTimer = setTimeout(() => {
         refreshUnknownTimer = null;
+        // Don't keep superseding a slow list request with every progress tick.
+        if (liveUpdatesRef.current) {
+          scheduleRefreshUnknownTasks();
+          return;
+        }
         void fetchTasksRef.current();
       }, 1000);
     };
@@ -421,12 +426,10 @@ export const DownloadsPage: React.FC = () => {
       rafId = null;
       if (pendingEvents.size === 0) return;
 
-      const eventsBatch = new Map(pendingEvents);
-      pendingEvents.clear();
+      const eventsBatch = pendingEvents;
+      pendingEvents = new Map();
 
-      const currentTab = filterTabRef.current;
-      const isServerPagedNow = currentTab === 'completed' || currentTab === 'failed';
-      if (isServerPagedNow) {
+      if (serverPagedRef.current) {
         // Server-paged views cannot be patched in place: a row may belong on another page
         // and the server-side totals change with every transition, so reload the page.
         if (Array.from(eventsBatch.values()).some(event => event.status !== 'downloading')) {
@@ -436,69 +439,30 @@ export const DownloadsPage: React.FC = () => {
       }
 
       const prevTasks = tasksRef.current;
-      const taskMap = new Map<string, DownloadTask>();
-      for (const t of prevTasks) {
-        taskMap.set(t.id, t);
+      // Walk the list once and copy it only when an event actually changes a row.
+      let updated = prevTasks;
+      let statusChanged = false;
+      for (let i = 0; i < prevTasks.length && eventsBatch.size; i++) {
+        const task = prevTasks[i];
+        const event = eventsBatch.get(task.id);
+        if (!event) continue;
+        eventsBatch.delete(task.id);
+        const next = applyTaskEvent(task, event);
+        if (next === task) continue;
+        if (updated === prevTasks) updated = prevTasks.slice();
+        updated[i] = next;
+        if (task.status !== next.status) statusChanged = true;
       }
 
-      const newDiscoveredTasks: DownloadTask[] = [];
-      let hasChanges = false;
-
-      eventsBatch.forEach((event, taskId) => {
-        const existing = taskMap.get(taskId);
-        if (!existing) {
-          // Unmapped task discovered via SSE: schedule a background sync to fetch genuine DB record
-          scheduleRefreshUnknownTasks();
-          hasChanges = true;
-          newDiscoveredTasks.push({
-            id: event.taskId,
-            userId: event.userId || '',
-            username: '',
-            title: event.title,
-            episode: event.episode,
-            sourceName: '',
-            sourceUrl: '',
-            filePath: '',
-            relativePath: '',
-            tempDir: '',
-            status: event.status,
-            progress: event.progress,
-            speedBytesSec: event.speedBytesSec || 0,
-            downloadedSegments: event.downloadedSegments || 0,
-            totalSegments: event.totalSegments || 0,
-            totalBytes: event.totalBytes || 0,
-            errorMsg: event.errorMsg || '',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          });
-          return;
-        }
-
-        const next = applyTaskEvent(existing, event);
-        if (next !== existing) {
-          hasChanges = true;
-          taskMap.set(taskId, next);
-        }
-      });
-
-      if (!hasChanges) return;
-
-      const updated: DownloadTask[] = [];
-      if (newDiscoveredTasks.length > 0) {
-        updated.push(...newDiscoveredTasks);
-      }
-      for (const t of prevTasks) {
-        updated.push(taskMap.get(t.id) || t);
-      }
-
+      // New tasks need real paths, source and timestamps before actions are safe.
+      if (eventsBatch.size) scheduleRefreshUnknownTasks();
+      if (updated === prevTasks) return;
       tasksRef.current = updated;
       setTasks(updated);
-      // Tab badges follow the same list. Skip the update when the numbers are unchanged so
-      // the ~120ms progress flush does not re-render the whole page.
-      setTaskCounts((prev) => {
+      if (statusChanged) {
         const next = computeTaskCounts(updated);
-        return sameTaskCounts(prev, next) ? prev : next;
-      });
+        setTaskCounts(prev => sameTaskCounts(prev, next) ? prev : next);
+      }
     };
 
     const unsubscribe = api.subscribeDownloadEvents((event: DownloadEvent) => {
@@ -690,19 +654,21 @@ export const DownloadsPage: React.FC = () => {
     }
   };
 
-  const handleBatchDeleteSelected = async () => {
-    if (!selectedTaskIds.size) return;
+  const resolveSelection = async () => {
     try {
       const all = await api.getDownloadTasks();
       const selected = all.filter(task => selectedTaskIds.has(task.id));
-      if (selected.length !== selectedTaskIds.size) {
-        error('部分任务已变更，请刷新后重新选择');
-        return;
-      }
-      setDeletingTasks(selected);
+      if (selected.length === selectedTaskIds.size) return selected;
+      error('部分任务已变更，请刷新后重新选择');
     } catch (err) {
       error(`无法核对所选任务，请重试。${getErrorMessage(err)}`);
     }
+  };
+
+  const handleBatchDeleteSelected = async () => {
+    if (!selectedTaskIds.size) return;
+    const selected = await resolveSelection();
+    if (selected) setDeletingTasks(selected);
   };
 
   const handleBatchPauseSelected = async () => {
@@ -761,14 +727,8 @@ export const DownloadsPage: React.FC = () => {
 
   const handleBatchCopyUrls = async () => {
     if (selectedTaskIds.size === 0) return;
-    let selected = tasks.filter((t) => selectedTaskIds.has(t.id));
-    if (selected.length < selectedTaskIds.size) {
-      try {
-        const all = await api.getDownloadTasks();
-        selected = all.filter((t) => selectedTaskIds.has(t.id));
-      } catch (_) {}
-    }
-    if (selected.length === 0) return;
+    const selected = await resolveSelection();
+    if (!selected) return;
 
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     const lines = selected.map((t) => {
@@ -803,27 +763,17 @@ export const DownloadsPage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleExportTasks = async () => {
-    let tasksToExport = tasks;
-
-    // 1. If user explicitly selected tasks, export selected tasks (resolving cross-page if needed)
-    if (selectedTaskIds.size > 0) {
-      let selected = tasks.filter((t) => selectedTaskIds.has(t.id));
-      if (selected.length < selectedTaskIds.size) {
-        try {
-          const all = await api.getDownloadTasks();
-          selected = all.filter((t) => selectedTaskIds.has(t.id));
-        } catch (_) {}
-      }
+    let tasksToExport: DownloadTask[];
+    if (selectedTaskIds.size) {
+      const selected = await resolveSelection();
+      if (!selected) return;
       tasksToExport = selected;
-    } else if ((totalServerTasks && totalServerTasks > tasks.length) || (taskCounts.all && taskCounts.all > tasks.length)) {
-      // 2. If server has more tasks than current page, fetch all tasks for full backup
+    } else {
       try {
-        const all = await api.getDownloadTasks();
-        if (all && all.length > 0) {
-          tasksToExport = all;
-        }
+        tasksToExport = await api.getDownloadTasks();
       } catch (err) {
-        console.warn('Failed to fetch full task list for export, falling back to current page:', err);
+        error(`无法获取完整任务清单，已取消导出。${getErrorMessage(err)}`);
+        return;
       }
     }
 
@@ -1042,7 +992,7 @@ export const DownloadsPage: React.FC = () => {
     }
   };
 
-  const getVideoStreamUrl = (task: DownloadTask, forDownload = false) => {
+  const getVideoStreamUrl = (task: Partial<Pick<DownloadTask, 'relativePath' | 'filePath'>>, forDownload = false) => {
     let base = '';
     if (task.relativePath) {
       base = `/downloads/${task.relativePath.split('/').map(encodeURIComponent).join('/')}`;
@@ -1078,31 +1028,19 @@ export const DownloadsPage: React.FC = () => {
     }
 
     const cleanTitle = activeTask.title.trim();
-    let sameSeriesTasks: DownloadTask[] = [];
-
-    // If server-paged, fetch all completed episodes of this series to supply the full playlist
+    type LocalEpisode = Pick<DownloadTask, 'id' | 'episode' | 'relativePath'> & { filePath?: string };
+    let epList: LocalEpisode[] = tasks.filter(t => t.status === 'completed' && t.title.trim() === cleanTitle);
     if (isServerPaged) {
       try {
-        const res = await api.getDownloadTasksPaged({
-          status: 'completed',
-          kw: cleanTitle,
-          limit: 300,
-        });
-        if (res.tasks && res.tasks.length > 0) {
-          sameSeriesTasks = res.tasks
-            .filter((t) => t.status === 'completed' && t.title.trim() === cleanTitle)
-            .sort((a, b) => compareEpisodeNames(a.episode, b.episode));
-        }
-      } catch (_) {}
+        epList = await api.getCompletedPlaylist(cleanTitle);
+      } catch (_) {
+        info('未能加载完整播放列表，暂时使用本页分集');
+      }
     }
+    epList = epList.filter(t => t.id !== activeTask.id);
+    epList.push(activeTask);
+    epList.sort((a, b) => compareEpisodeNames(a.episode, b.episode));
 
-    if (sameSeriesTasks.length === 0) {
-      sameSeriesTasks = tasks
-        .filter((t) => t.status === 'completed' && t.title.trim() === cleanTitle)
-        .sort((a, b) => compareEpisodeNames(a.episode, b.episode));
-    }
-
-    const epList = sameSeriesTasks.length > 0 ? sameSeriesTasks : [activeTask];
     const detail: VideoDetail = {
       sourceId: activeTask.sourceName || 'local',
       sourceName: activeTask.sourceName || '本地视频',
@@ -1133,22 +1071,19 @@ export const DownloadsPage: React.FC = () => {
     setPlayingDetail(detail);
   };
 
-  // Filter tasks by tab and debounced search text for fluid non-blocking UI responsiveness
   const filteredTasks = useMemo(
-    () => filterTasks(tasks, filterTab, debouncedSearchText),
-    [tasks, filterTab, debouncedSearchText]
+    () => isServerPaged ? tasks : filterTasks(tasks, filterTab, debouncedSearchText),
+    [tasks, isServerPaged, filterTab, debouncedSearchText]
   );
 
-  // Derived sorted tasks for flat view
-  const sortedTasks = useMemo(
-    () => sortTasks(filteredTasks, sortBy, sortOrder),
-    [filteredTasks, sortBy, sortOrder]
-  );
+  const sortedTasks = useMemo(() => {
+    if (isGrouped) return [];
+    return isServerPaged ? filteredTasks : sortTasks(filteredTasks, sortBy, sortOrder);
+  }, [filteredTasks, sortBy, sortOrder, isGrouped, isServerPaged]);
 
-  // Derived grouped series from filtered tasks, with group-level sorting
   const groupedSeries = useMemo<GroupedSeries[]>(
-    () => groupSeries(filteredTasks, sortBy, sortOrder),
-    [filteredTasks, sortBy, sortOrder]
+    () => isGrouped ? groupSeries(filteredTasks, sortBy, sortOrder) : [],
+    [filteredTasks, sortBy, sortOrder, isGrouped]
   );
 
   const toggleExpandSeries = (title: string) => {
@@ -1221,7 +1156,6 @@ export const DownloadsPage: React.FC = () => {
   };
 
   // Pagination calculation based on current view mode and server-side paging state
-  const isGrouped = viewMode === 'grouped';
   const totalItems = isServerPaged
     ? (totalServerTasks ?? 0)
     : isGrouped
@@ -1231,10 +1165,10 @@ export const DownloadsPage: React.FC = () => {
   const currentSafePage = clampPage(currentPage, totalPages);
 
   useEffect(() => {
-    if (currentPage > totalPages) {
+    if (!loading && !isServerPaged && currentPage > totalPages) {
       setCurrentPage(totalPages);
     }
-  }, [currentPage, totalPages]);
+  }, [currentPage, totalPages, isServerPaged, loading]);
 
   const paginatedTasks = useMemo(() => {
     if (isServerPaged) {
@@ -1243,18 +1177,13 @@ export const DownloadsPage: React.FC = () => {
     return paginateSlice(sortedTasks, currentSafePage, pageSize);
   }, [sortedTasks, isServerPaged, currentSafePage, pageSize]);
 
-  const paginatedGroups = useMemo(() => {
-    if (isServerPaged) {
-      return groupedSeries;
-    }
-    return paginateSlice(groupedSeries, currentSafePage, pageSize);
-  }, [groupedSeries, isServerPaged, currentSafePage, pageSize]);
+  const paginatedGroups = useMemo(
+    () => paginateSlice(groupedSeries, currentSafePage, pageSize),
+    [groupedSeries, currentSafePage, pageSize]
+  );
 
-  const activeCount = taskCounts.downloading ?? tasks.filter((t) => t.status === 'downloading' || t.status === 'merging').length;
-  const pausedOrPendingCount = taskCounts.other ?? tasks.filter((t) => t.status === 'paused' || t.status === 'pending').length;
-  const completedCount = totalServerTasks !== null && filterTab === 'completed' ? totalServerTasks : (taskCounts.completed ?? tasks.filter((t) => t.status === 'completed').length);
-  const failedCount = totalServerTasks !== null && filterTab === 'failed' ? totalServerTasks : (taskCounts.failed ?? tasks.filter((t) => t.status === 'failed').length);
-  const totalCount = taskCounts.all ?? tasks.length;
+  const { downloading: activeCount, other: pausedOrPendingCount, completed: completedCount,
+    failed: failedCount, all: totalCount } = taskCounts;
   const totalSpeed = useMemo(() => {
     return tasks
       .filter((t) => t.status === 'downloading' || t.status === 'merging')
@@ -1697,6 +1626,7 @@ export const DownloadsPage: React.FC = () => {
               onChange={(e) => {
                 const val = e.target.value as SortByField;
                 setSortBy(val);
+                setCurrentPage(1);
                 try {
                   localStorage.setItem('zy_downloads_sort_by', val);
                 } catch (_) {}
@@ -1715,6 +1645,7 @@ export const DownloadsPage: React.FC = () => {
               onClick={() => {
                 const nextOrder = sortOrder === 'desc' ? 'asc' : 'desc';
                 setSortOrder(nextOrder);
+                setCurrentPage(1);
                 try {
                   localStorage.setItem('zy_downloads_sort_order', nextOrder);
                 } catch (_) {}
@@ -1879,6 +1810,14 @@ export const DownloadsPage: React.FC = () => {
       {/* Task List */}
       {loading ? (
         <div className="py-20 text-center text-sm text-slate-500">正在获取下载任务列表...</div>
+      ) : loadError ? (
+        <div role="alert" className="py-20 text-center text-sm text-slate-400">
+          下载任务加载失败
+          <button className="ml-3 text-indigo-400 hover:underline" onClick={() => {
+            setLoading(true);
+            void fetchTasksRef.current();
+          }}>重新加载</button>
+        </div>
       ) : totalItems === 0 ? (
         <div className="py-24 text-center space-y-3 bg-slate-900/40 border border-slate-800/60 rounded-3xl">
           <Download className="h-12 w-12 text-slate-700 mx-auto" />
@@ -2153,7 +2092,7 @@ export const DownloadsPage: React.FC = () => {
       )}
 
       {/* Pagination Controls */}
-      {totalPages > 1 && (
+      {!loading && !loadError && totalPages > 1 && (
         <div className="flex items-center justify-center space-x-2 pt-4 pb-2">
           <button
             disabled={currentSafePage <= 1}

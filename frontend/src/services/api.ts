@@ -20,6 +20,7 @@ import {
 } from '../types';
 
 import { countUsersByRole, filterUsers, type UserRoleFilter } from '../utils/userList';
+import type { SortByField, SortOrder, TaskCounts } from '../utils/taskFilters';
 import { clampPage, pageCount, paginateSlice } from '../utils/pagination';
 import { createSSEManager } from './sseClient';
 import { authFetch, checkAuthError } from './authTransport';
@@ -274,11 +275,19 @@ export const api = {
     return Array.isArray(json.data) ? json.data : (json.data?.tasks || []);
   },
 
+  async getCompletedPlaylist(title: string) {
+    return request<Pick<DownloadTask, 'id' | 'episode' | 'relativePath'>[]>(
+      `/download/playlist?title=${encodeURIComponent(title)}`, {}, '获取本地播放列表失败'
+    );
+  },
+
   async getDownloadTask(id: string): Promise<DownloadTask> {
     return request<DownloadTask>(`/download/tasks/${encodeURIComponent(id)}`, {}, '获取任务详情失败');
   },
 
   async getDownloadTasksPaged(options: {
+    sortBy?: Exclude<SortByField, 'title'>;
+    order?: SortOrder;
     page?: number;
     limit?: number;
     status?: string;
@@ -289,13 +298,7 @@ export const api = {
     total: number;
     page: number;
     limit: number;
-    counts?: {
-      all: number;
-      downloading: number;
-      completed: number;
-      failed: number;
-      other: number;
-    };
+    counts?: TaskCounts;
   }> {
     const params = new URLSearchParams();
     if (options.page) params.set('page', String(options.page));
@@ -303,6 +306,8 @@ export const api = {
     if (options.status) params.set('status', options.status);
     if (options.userId) params.set('user_id', options.userId);
     if (options.kw) params.set('kw', options.kw);
+    if (options.sortBy) params.set('sortBy', options.sortBy);
+    if (options.order) params.set('order', options.order);
 
     const res = await authFetch(`${BASE_URL}/download/tasks?${params.toString()}`, {
       headers: getAuthHeaders(),

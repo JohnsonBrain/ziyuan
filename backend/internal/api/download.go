@@ -196,30 +196,15 @@ func (h *DownloadHandler) GetTasks(c *gin.Context) {
 
 	// Paged query if limit > 0
 	if limit > 0 {
-		tasks, total, err := h.db.GetTasksFiltered(targetUserID, status, kw, page, limit)
+		result, err := h.db.GetTaskPage(storage.TaskPageQuery{
+			UserID: targetUserID, Status: status, Keyword: kw, Page: page, Limit: limit,
+			SortBy: c.Query("sortBy"), Order: c.Query("order"),
+		})
 		if err != nil {
 			internalError(c, "获取任务列表", err)
 			return
 		}
-		if tasks == nil {
-			tasks = []*model.DownloadTask{}
-		}
-		counts, err := h.db.GetTaskCounts(targetUserID)
-		if err != nil {
-			internalError(c, "获取任务统计", err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"code":    200,
-			"message": "success",
-			"data": gin.H{
-				"tasks":  tasks,
-				"total":  total,
-				"page":   page,
-				"limit":  limit,
-				"counts": counts,
-			},
-		})
+		c.JSON(http.StatusOK, gin.H{"code": 200, "message": "success", "data": result})
 		return
 	}
 

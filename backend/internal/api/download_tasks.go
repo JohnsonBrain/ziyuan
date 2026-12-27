@@ -249,3 +249,22 @@ func (h *DownloadHandler) OpenFolder(c *gin.Context) {
 	}()
 	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "已在系统文件管理器中打开"})
 }
+
+func (h *DownloadHandler) GetPlaylist(c *gin.Context) {
+	user := auth.GetCurrentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "message": "请先登录"})
+		return
+	}
+	title := strings.TrimSpace(c.Query("title"))
+	if title == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "请指定剧名"})
+		return
+	}
+	entries, err := h.db.CompletedPlaylist(user.ID, title)
+	if err != nil {
+		internalError(c, "获取本地播放列表", err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "success", "data": entries})
+}

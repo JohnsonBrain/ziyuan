@@ -251,30 +251,10 @@ func TestGetTasksFilteredWithKeyword(t *testing.T) {
 		}
 	}
 
-	// 1. Search with keyword "甄嬛"
-	results, total, err := db.GetTasksFiltered("user1", "completed", "甄嬛", 1, 10)
-	if err != nil {
-		t.Fatalf("GetTasksFiltered failed: %v", err)
-	}
-	if total != 2 || len(results) != 2 {
-		t.Fatalf("expected 2 tasks for '甄嬛', got total=%d, len=%d", total, len(results))
-	}
-
-	// 2. Search with keyword "狂飙"
-	results, total, err = db.GetTasksFiltered("user1", "completed", "狂飙", 1, 10)
-	if err != nil {
-		t.Fatalf("GetTasksFiltered failed: %v", err)
-	}
-	if total != 1 || len(results) != 1 {
-		t.Fatalf("expected 1 task for '狂飙', got total=%d, len=%d", total, len(results))
-	}
-
-	// 3. Search with non-matching keyword
-	results, total, err = db.GetTasksFiltered("user1", "completed", "流浪地球", 1, 10)
-	if err != nil {
-		t.Fatalf("GetTasksFiltered failed: %v", err)
-	}
-	if total != 0 || len(results) != 0 {
-		t.Fatalf("expected 0 tasks for '流浪地球', got total=%d, len=%d", total, len(results))
+	for keyword, want := range map[string]int{"甄嬛": 2, "狂飙": 1, "流浪地球": 0} {
+		page, err := db.GetTaskPage(TaskPageQuery{UserID: "user1", Status: "completed", Keyword: keyword, Page: 1, Limit: 10})
+		if err != nil || page.Total != want || len(page.Tasks) != want || page.Counts.Completed != 3 {
+			t.Fatalf("keyword %q: %+v, %v", keyword, page, err)
+		}
 	}
 }
