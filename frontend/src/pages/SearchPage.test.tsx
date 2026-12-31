@@ -135,6 +135,47 @@ it('renders batches immediately, then saves only the final ranking and keeps inp
   expect(storage.getItem('zy_search_draft')).toBe('下一部');
 });
 
+it('restores a draft before the first search without creating a result snapshot', () => {
+  const storage = createMemoryStorage();
+  vi.stubGlobal('sessionStorage', storage);
+  storage.setItem('zy_search_draft', '尚未提交');
+  render(<SearchPage onGoToDownloads={vi.fn()} />);
+  expect(screen.getByDisplayValue('尚未提交')).toBeTruthy();
+  expect(storage.getItem('zy_search_cache')).toBeNull();
+  expect(api.searchVideosStream).not.toHaveBeenCalled();
+});
+
+it('restores legacy results and saves view changes without rewriting them', () => {
+  vi.stubGlobal('scrollTo', vi.fn());
+  const storage = createMemoryStorage();
+  vi.stubGlobal('sessionStorage', storage);
+  storage.setItem('zy_search_cache', JSON.stringify({
+    keyword: '剧集', hasSearched: true, selectedCategory: '全部', selectedYear: '全部年份',
+    sortBy: 'year', currentPage: 1, pageSize: 10,
+    results: Array.from({ length: 16 }, (_, index) => video(`剧集${index + 1}`)),
+  }));
+  const view = render(<SearchPage onGoToDownloads={vi.fn()} />);
+  const sort = () => screen.getByText('智能默认排序').closest('select')!;
+  expect(sort().value).toBe('year');
+  expect(screen.queryByTitle('剧集11')).toBeNull();
+  const writes = vi.spyOn(storage, 'setItem');
+  fireEvent.change(sort(), { target: { value: 'sources' } });
+  fireEvent.change(screen.getByText('15 条').closest('select')!, { target: { value: '15' } });
+  fireEvent.click(screen.getByText('电视剧', { selector: 'button' }));
+  fireEvent.click(screen.getByText('2', { selector: 'button' }));
+  expect(screen.getByTitle('剧集16')).toBeTruthy();
+  expect(writes.mock.calls.some(([key]) => key === 'zy_search_cache')).toBe(false);
+
+  view.unmount();
+  window.history.replaceState(null, '', '/');
+  render(<SearchPage onGoToDownloads={vi.fn()} />);
+  expect(sort().value).toBe('sources');
+  expect(screen.getByText('15 条').closest('select')!.value).toBe('15');
+  expect(screen.getByTitle('剧集16')).toBeTruthy();
+  expect(screen.queryByTitle('剧集1')).toBeNull();
+  expect(new URLSearchParams(window.location.search).get('cat')).toBe('电视剧');
+});
+
 it('keeps a source that returns late and clears it when the next search has no such source', async () => {
   vi.mocked(api.searchVideosStream).mockImplementation(async (keyword, options) => {
     const other = video(keyword + '番外');
@@ -177,6 +218,31 @@ it('keeps pagination with the submitted search and ignores an older page after a
   await act(async () => finishPage({ total: 1, results: [video('迟到的第一页续集')] }));
   expect(screen.queryByTitle('迟到的第一页续集')).toBeNull();
   expect(screen.getByTitle('第二部')).toBeTruthy();
+  expect(screen.getByText(/抓取采集站第 2 页/)).toBeTruthy();
+});
+
+it('counts unchanged and empty pages together and restarts the count on a source upgrade', async () => {
+  const storage = createMemoryStorage();
+  vi.stubGlobal('sessionStorage', storage);
+  const writes = vi.spyOn(storage, 'setItem');
+  vi.mocked(api.searchVideosStream).mockImplementation(async (keyword, options) => {
+    options.onBatch({ source: '测试源', finishedSources: 1, totalSources: 1, items: [video(keyword)] });
+    options.onDone?.({ total: 1, keyword });
+  });
+  const upgraded = video('测试剧', '高清');
+  for (const results of [[video('测试剧')], [], [upgraded], [upgraded], [], [upgraded]]) {
+    vi.mocked(api.searchVideos).mockResolvedValueOnce({ total: results.length, results });
+  }
+  render(<SearchPage onGoToDownloads={vi.fn()} />);
+  await submit('测试剧');
+  writes.mockClear();
+  for (let page = 2; page <= 7; page++) {
+    await act(async () => { fireEvent.click(screen.getByText(new RegExp(`抓取采集站第 ${page} 页`))); });
+  }
+  expect(screen.getByTitle(/测试源.*高清/)).toBeTruthy();
+  expect(screen.getByText(/连续 3 页/)).toBeTruthy();
+  expect(writes.mock.calls.filter(([key]) => key === 'zy_search_cache')).toHaveLength(1);
+  await submit('下一部');
   expect(screen.getByText(/抓取采集站第 2 页/)).toBeTruthy();
 });
 

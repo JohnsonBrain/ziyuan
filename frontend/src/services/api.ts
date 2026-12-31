@@ -162,7 +162,13 @@ export const api = {
         // Not a JSON error body, keep the status-based message.
       }
       if (res.status === 401) checkAuthError(res, { code: 401 });
-      throw new Error(message);
+      const failure = new Error(message);
+      // The same query would be rejected again by the non-streaming endpoint.
+      if (options.onError && [400, 401, 403, 429].includes(res.status)) {
+        options.onError(failure);
+        return;
+      }
+      throw failure;
     }
 
     if (!res.body) {

@@ -78,6 +78,25 @@ describe('API session responses', () => {
     expect(window.fetch).toBe(fetchMock);
   });
 
+  it.each([400, 401, 403, 429])('reports HTTP %i without triggering a second search', async status => {
+    const { api } = await import('./api');
+    const onError = vi.fn();
+    fetchMock.mockResolvedValueOnce(Response.json({ message: '请求被拒绝' }, { status }));
+    await api.searchVideosStream('show', { onBatch: vi.fn(), onError });
+    expect(onError).toHaveBeenCalledWith(new Error('请求被拒绝'));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('still rejects when the stream endpoint is unavailable or no error handler was supplied', async () => {
+    const { api } = await import('./api');
+    const onError = vi.fn();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await expect(api.searchVideosStream('show', { onBatch: vi.fn(), onError })).rejects.toThrow('404');
+    expect(onError).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    await expect(api.searchVideosStream('show', { onBatch: vi.fn() })).rejects.toThrow('429');
+  });
+
   it('reports a truncated search stream so the page can fall back', async () => {
     const { api } = await import('./api');
     fetchMock.mockResolvedValueOnce(new Response('event: batch\ndata: {"items":[]}\n\n'));

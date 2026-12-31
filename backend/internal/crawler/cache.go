@@ -12,33 +12,34 @@ const (
 	maxDetailCacheEntries = 1000
 )
 
+func makeCacheRoom[T any](entries map[string]T, key string, capacity int, now time.Time, expiry func(T) time.Time) {
+	if len(entries) < capacity {
+		return
+	}
+	if _, exists := entries[key]; exists {
+		return
+	}
+	var oldest string
+	var earliest time.Time
+	for k, entry := range entries {
+		end := expiry(entry)
+		if !now.Before(end) {
+			delete(entries, k)
+		} else if earliest.IsZero() || end.Before(earliest) {
+			oldest, earliest = k, end
+		}
+	}
+	if len(entries) >= capacity {
+		delete(entries, oldest)
+	}
+}
+
 func (a *Aggregator) setDetailCache(key string, detail *model.VideoDetail) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	now := time.Now()
-	if len(a.detailCache) >= maxDetailCacheEntries {
-		for k, v := range a.detailCache {
-			if now.After(v.staleUntil) {
-				delete(a.detailCache, k)
-			}
-		}
-	}
-
-	if len(a.detailCache) >= maxDetailCacheEntries {
-		var oldestKey string
-		var earliestExpiry time.Time
-		for k, v := range a.detailCache {
-			if oldestKey == "" || v.staleUntil.Before(earliestExpiry) {
-				oldestKey = k
-				earliestExpiry = v.staleUntil
-			}
-		}
-		if oldestKey != "" {
-			delete(a.detailCache, oldestKey)
-		}
-	}
-
+	makeCacheRoom(a.detailCache, key, maxDetailCacheEntries, now, func(e detailCacheEntry) time.Time { return e.staleUntil })
 	a.detailCache[key] = detailCacheEntry{
 		detail:     detail,
 		expires:    now.Add(10 * time.Minute),
@@ -50,34 +51,11 @@ func (a *Aggregator) setCache(key string, results []model.AggregatedVideo) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	// If cache exceeds max capacity, first purge expired entries
-	if len(a.cache) >= maxCacheEntries {
-		now := time.Now()
-		for k, v := range a.cache {
-			if now.After(v.expires) {
-				delete(a.cache, k)
-			}
-		}
-	}
-
-	// If still at capacity, evict the earliest expiring entry
-	if len(a.cache) >= maxCacheEntries {
-		var oldestKey string
-		var earliestExpiry time.Time
-		for k, v := range a.cache {
-			if oldestKey == "" || v.expires.Before(earliestExpiry) {
-				oldestKey = k
-				earliestExpiry = v.expires
-			}
-		}
-		if oldestKey != "" {
-			delete(a.cache, oldestKey)
-		}
-	}
-
+	now := time.Now()
+	makeCacheRoom(a.cache, key, maxCacheEntries, now, func(e cacheEntry) time.Time { return e.expires })
 	a.cache[key] = cacheEntry{
 		results: results,
-		expires: time.Now().Add(5 * time.Minute),
+		expires: now.Add(5 * time.Minute),
 	}
 }
 

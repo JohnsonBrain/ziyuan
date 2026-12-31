@@ -53,11 +53,7 @@ const YEARS = ['全部年份', '2026', '2025', '2024', '2023', '2022', '2021', '
 
 type SortType = 'default' | 'sources' | 'year';
 
-interface SearchCacheState {
-  keyword: string;
-  submittedKeyword?: string;
-  results: AggregatedVideo[];
-  hasSearched: boolean;
+interface SearchView {
   selectedCategory: string;
   selectedYear: string;
   sortBy: SortType;
@@ -65,29 +61,36 @@ interface SearchCacheState {
   pageSize: number;
 }
 
+interface SearchCacheState extends SearchView {
+  keyword: string;
+  submittedKeyword?: string;
+  results: AggregatedVideo[];
+  hasSearched: boolean;
+}
+
 const loadSearchCache = (): SearchCacheState => {
+  let cached: Partial<SearchCacheState> = {};
+  let draft: string | null = null;
   try {
-    const raw = sessionStorage.getItem('zy_search_cache');
-    if (raw) {
-      const cached: SearchCacheState = JSON.parse(raw);
-      if (typeof cached.keyword === 'string' && Array.isArray(cached.results)) {
-        return {
-          ...cached,
-          submittedKeyword: cached.submittedKeyword ?? (cached.hasSearched ? cached.keyword : ''),
-          keyword: sessionStorage.getItem('zy_search_draft') ?? cached.keyword,
-        };
-      }
-    }
+    draft = sessionStorage.getItem('zy_search_draft');
+    const snapshot = JSON.parse(sessionStorage.getItem('zy_search_cache') ?? 'null');
+    if (typeof snapshot?.keyword === 'string' && Array.isArray(snapshot.results)) cached = snapshot;
+  } catch (_) {}
+  // Older snapshots store view settings alongside the results.
+  let view: Partial<SearchView> = cached;
+  try {
+    view = JSON.parse(sessionStorage.getItem('zy_search_view') ?? 'null') ?? cached;
   } catch (_) {}
   return {
-    keyword: '',
-    results: [],
-    hasSearched: false,
-    selectedCategory: '全部',
-    selectedYear: '全部年份',
-    sortBy: 'default',
-    currentPage: 1,
-    pageSize: 15,
+    keyword: draft ?? cached.keyword ?? '',
+    submittedKeyword: cached.submittedKeyword ?? (cached.hasSearched ? cached.keyword : ''),
+    results: cached.results ?? [],
+    hasSearched: cached.hasSearched ?? false,
+    selectedCategory: view.selectedCategory ?? '全部',
+    selectedYear: view.selectedYear ?? '全部年份',
+    sortBy: view.sortBy ?? 'default',
+    currentPage: view.currentPage ?? 1,
+    pageSize: view.pageSize ?? 15,
   };
 };
 
@@ -157,10 +160,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   const [currentPage, setCurrentPage] = useState(cachedState.currentPage);
   const [pageSize, setPageSize] = useState(cachedState.pageSize);
   const [upstreamPage, setUpstreamPage] = useState<number>(1);
-  const [hasMoreUpstream, setHasMoreUpstream] = useState<boolean>(true);
-  // Consecutive empty upstream pages. Sources paginate sparsely, so one empty page does
-  // not mean the end of the catalogue.
-  const emptyUpstreamPagesRef = useRef(0);
+  const [unchangedPages, setUnchangedPages] = useState(0);
   const [loadingMoreUpstream, setLoadingMoreUpstream] = useState<boolean>(false);
 
   // Source site filter
@@ -280,22 +280,20 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   }, [keyword]);
 
   useEffect(() => {
-    if (loading) return;
+    if (loading || results === cachedState.results) return;
     try {
-      const stateToSave: SearchCacheState = {
-        keyword: submittedKeyword,
-        submittedKeyword,
-        results,
-        hasSearched,
-        selectedCategory,
-        selectedYear,
-        sortBy,
-        currentPage,
-        pageSize,
-      };
-      sessionStorage.setItem('zy_search_cache', JSON.stringify(stateToSave));
+      sessionStorage.setItem('zy_search_cache', JSON.stringify({
+        keyword: submittedKeyword, submittedKeyword, results, hasSearched,
+      }));
     } catch (_) {}
-  }, [loading, submittedKeyword, results, hasSearched, selectedCategory, selectedYear, sortBy, currentPage, pageSize]);
+  }, [loading, cachedState.results, submittedKeyword, results, hasSearched]);
+
+  useEffect(() => {
+    try {
+      const view: SearchView = { selectedCategory, selectedYear, sortBy, currentPage, pageSize };
+      sessionStorage.setItem('zy_search_view', JSON.stringify(view));
+    } catch (_) {}
+  }, [selectedCategory, selectedYear, sortBy, currentPage, pageSize]);
 
   // Search History from localStorage
   const [history, setHistory] = useState<string[]>(() => {
@@ -623,8 +621,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
     setHasSearched(true);
     setCurrentPage(1);
     setUpstreamPage(1);
-    setHasMoreUpstream(true);
-    emptyUpstreamPagesRef.current = 0;
+    setUnchangedPages(0);
     setStreamProgress(null);
 
     const titleMap = new Map<string, AggregatedVideo>();
@@ -710,7 +707,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
   handleSearchRef.current = handleSearch;
 
   const handleLoadMoreUpstream = async () => {
-    if (!submittedKeyword || loading || loadingMoreUpstream || !hasMoreUpstream) return;
+    if (!submittedKeyword || loading || loadingMoreUpstream || unchangedPages >= 3) return;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const nextPage = upstreamPage + 1;
@@ -720,32 +717,25 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
       if (controller.signal.aborted) return;
       const newItems = data.results || [];
 
-      if (newItems.length === 0) {
-        // Sources paginate sparsely: one empty page does not mean the catalogue is
-        // exhausted, so keep going for a few pages before giving up.
-        emptyUpstreamPagesRef.current += 1;
-        setUpstreamPage(nextPage);
-        if (emptyUpstreamPagesRef.current >= 3) {
-          setHasMoreUpstream(false);
-          info('上游采集站已无更多匹配影视数据');
-        } else {
-          info(`第 ${nextPage} 页暂无数据，可继续尝试下一页`);
-        }
-      } else {
-        emptyUpstreamPagesRef.current = 0;
-        setUpstreamPage(nextPage);
+      setUpstreamPage(nextPage);
+      if (newItems.length > 0) {
         const titleMap = new Map<string, AggregatedVideo>();
         for (const item of resultsRef.current) {
           titleMap.set(item.title.trim().toLowerCase(), item);
         }
         const previousCount = titleMap.size;
-        mergeSearchResults(titleMap, newItems);
-        const addedCount = titleMap.size - previousCount;
-        const merged = Array.from(titleMap.values());
-        resultsRef.current = merged;
-        setResults(merged);
-        success(`第 ${nextPage} 页加载完成，新增 ${addedCount} 部影视，聚合源线路已同步更新`);
+        if (mergeSearchResults(titleMap, newItems)) {
+          setUnchangedPages(0);
+          const merged = Array.from(titleMap.values());
+          resultsRef.current = merged;
+          setResults(merged);
+          success(`第 ${nextPage} 页加载完成，新增 ${titleMap.size - previousCount} 部影视，聚合源线路已同步更新`);
+          return;
+        }
       }
+      // Some sources ignore the page parameter and repeat the same results.
+      setUnchangedPages(unchangedPages + 1);
+      info(`第 ${nextPage} 页暂无更新`);
     } catch (err) {
       if (!controller.signal.aborted) error(`抓取更多聚合数据失败: ${getErrorMessage(err) || err}`);
     } finally {
@@ -1598,7 +1588,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
         {/* Remote Upstream Aggregation Pagination Trigger */}
         {hasSearched && selectedCategory !== '观看历史' && selectedCategory !== '我的追剧' && results.length > 0 && (
           <div className="flex flex-col items-center justify-center pt-2 pb-2 space-y-2">
-            {hasMoreUpstream ? (
+            {unchangedPages < 3 ? (
               <button
                 type="button"
                 onClick={handleLoadMoreUpstream}
@@ -1618,7 +1608,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onGoToDownloads, downloa
                 )}
               </button>
             ) : (
-              <span className="text-[11px] text-slate-500">已检索全部采集站匹配数据</span>
+              <span className="text-[11px] text-slate-500">连续 3 页没有更新，已停止抓取</span>
             )}
           </div>
         )}
